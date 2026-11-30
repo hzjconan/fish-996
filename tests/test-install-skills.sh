@@ -51,6 +51,7 @@ t2_dir="$TMP_ROOT/t2"
 mkdir -p "$t2_dir"
 bash "$INSTALL_SH" --target "$t2_dir/skills" --with-rules "$t2_dir/AGENTS.md" >/dev/null
 [ -L "$t2_dir/skills/task-handoff" ] || fail "T2: task-handoff symlink missing"
+[ -L "$t2_dir/skills/task-implement" ] || fail "T2: task-implement symlink missing"
 [ -L "$t2_dir/skills/task-review-loop" ] || fail "T2: task-review-loop symlink missing"
 h_before="$(file_hash "$t2_dir/AGENTS.md")"
 out2="$(bash "$INSTALL_SH" --target "$t2_dir/skills" --force --with-rules "$t2_dir/AGENTS.md")"
@@ -100,7 +101,10 @@ cp "$t3_dir/AGENTS.md" "$t4_dir/AGENTS.md"
 awk '{ gsub(/HANDOFF_LEDGER\.md/, "STALE_LEDGER"); print }' "$t4_dir/AGENTS.md" > "$t4_dir/AGENTS.tmp"
 mv "$t4_dir/AGENTS.tmp" "$t4_dir/AGENTS.md"
 bash "$INSTALL_SH" --target "$t4_dir/skills" --force --with-rules "$t4_dir/AGENTS.md" --update-rules >/dev/null
-[ -L "$t4_dir/skills/task-handoff" ] || fail "T4: skill symlink missing"
+[ -L "$t4_dir/skills/task-handoff" ] || fail "T4: task-handoff symlink missing"
+[ -L "$t4_dir/skills/task-implement" ] || fail "T4: task-implement symlink missing"
+[ -L "$t4_dir/skills/task-review-loop" ] || fail "T4: task-review-loop symlink missing"
+grep -Fq "task-implement" "$t4_dir/AGENTS.md" || fail "T4: rules block missing task-implement"
 grep -Fq "HANDOFF_LEDGER.md" "$t4_dir/AGENTS.md" || fail "T4: rules block not refreshed"
 ! grep -Fq "STALE_LEDGER" "$t4_dir/AGENTS.md" || fail "T4: stale text remained"
 pass "Combined --target --force --with-rules --update-rules"
@@ -287,5 +291,27 @@ for bad_file in "$t11_dir/missing_end.md" "$t11_dir/missing_begin.md" "$t11_dir/
   [ "$(file_hash "$bad_file")" = "$hb" ] || fail "T11: $bad_file modified on default --with-rules failure"
 done
 pass "Malformed markers fail closed with zero disk modification on both --with-rules and --update-rules"
+
+# 12. Positive: --list outputs all 3 skills and --skill task-implement installs standalone in symlink & copy modes
+t12_dir="$TMP_ROOT/t12"
+mkdir -p "$t12_dir"
+list_out="$(bash "$INSTALL_SH" --list | LC_ALL=C sort)"
+expected_list="$(printf 'task-handoff\ntask-implement\ntask-review-loop')"
+[ "$list_out" = "$expected_list" ] || fail "T12: --list mismatch; got: $list_out"
+
+bash "$INSTALL_SH" --target "$t12_dir/sym" --skill task-implement --mode symlink >/dev/null
+[ -L "$t12_dir/sym/task-implement" ] || fail "T12a: task-implement symlink missing"
+[ -s "$t12_dir/sym/task-implement/SKILL.md" ] || fail "T12a: SKILL.md missing or empty"
+[ -s "$t12_dir/sym/task-implement/references/implementer-protocol.md" ] || fail "T12a: implementer-protocol.md missing or empty"
+[ ! -e "$t12_dir/sym/task-handoff" ] && [ ! -L "$t12_dir/sym/task-handoff" ] || fail "T12a: unexpected task-handoff installed"
+[ ! -e "$t12_dir/sym/task-review-loop" ] && [ ! -L "$t12_dir/sym/task-review-loop" ] || fail "T12a: unexpected task-review-loop installed"
+
+bash "$INSTALL_SH" --target "$t12_dir/cpy" --skill task-implement --mode copy >/dev/null
+[ -d "$t12_dir/cpy/task-implement" ] && [ ! -L "$t12_dir/cpy/task-implement" ] || fail "T12b: task-implement copied dir missing"
+[ -s "$t12_dir/cpy/task-implement/SKILL.md" ] || fail "T12b: copied SKILL.md missing or empty"
+[ -s "$t12_dir/cpy/task-implement/references/implementer-protocol.md" ] || fail "T12b: copied implementer-protocol.md missing or empty"
+[ ! -e "$t12_dir/cpy/task-handoff" ] && [ ! -L "$t12_dir/cpy/task-handoff" ] || fail "T12b: unexpected task-handoff copied"
+[ ! -e "$t12_dir/cpy/task-review-loop" ] && [ ! -L "$t12_dir/cpy/task-review-loop" ] || fail "T12b: unexpected task-review-loop copied"
+pass "--list returns all 3 skills and standalone --skill task-implement works in symlink and copy modes"
 
 echo "ALL $PASS_COUNT TESTS PASSED"

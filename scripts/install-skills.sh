@@ -51,7 +51,7 @@ Options:
 Examples:
   ./scripts/install-skills.sh --list
   ./scripts/install-skills.sh --target agy-global
-  ./scripts/install-skills.sh --target claude-global --skill task-handoff --skill task-review-loop
+  ./scripts/install-skills.sh --target claude-global --skill task-handoff --skill task-implement --skill task-review-loop
   ./scripts/install-skills.sh --target /path/to/repo/.agents/skills --mode copy --force
   ./scripts/install-skills.sh --target /path/to/repo/.agents/skills --with-rules /path/to/repo/AGENTS.md
   ./scripts/install-skills.sh --with-rules /path/to/repo/AGENTS.md --update-rules
@@ -86,9 +86,10 @@ print_managed_rules_block() {
     printf '%s%s\n' "$line" "$cr"
   done <<'EOF'
 <!-- fish-996:task-handoff-rules:begin -->
-## 开发工作流约定（Task Handoff & Review Loop）
+## 开发工作流约定（Task Handoff / Implement / Review Loop）
 
 - **新任务先出执行单**：收到“推进下一步”、规划任务、起草或按审稿意见修改执行单时，必须使用 `task-handoff` skill，在 `docs/handoffs/` 下起草并维护执行单；等用户审阅拍板并完成定稿后，再开始写代码。
+- **定稿后隔离实现**：执行单定稿开工（或需隔离上下文实施中等以上改动/外部评审返工）时，优先使用 `task-implement` skill 按直出阈值决定主会话直出或派发隔离单节点 `implementer` 施工（未安装该 skill 时由主会话直接实现）。
 - **验收前走独立复审闭环**：每个任务实施完成（或按外部评审返工完成）、向用户汇报验收前，必须使用 `task-review-loop` skill 执行「实现 → 独立只读复审 → 核实修复/举证异议 → 再复审」闭环（最多 5 轮）。
 - **收口策略**：在用户明确确认验收前，不得勾选任务清单，不得 `git commit`，不得 `git push`；待用户明确确认验收进入收口时，若项目启用了 `HANDOFF_LEDGER.md`（或需同步 `CODEBASE_MAP.md`），须先一并落盘更新台账与地图后再提交。
 <!-- fish-996:task-handoff-rules:end -->
