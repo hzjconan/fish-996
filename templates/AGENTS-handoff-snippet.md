@@ -26,7 +26,7 @@
 - **项目架构地图（可选）**：<!-- 如 `docs/CODEBASE_MAP.md`；未声明时仅自动探测默认 `docs/CODEBASE_MAP.md` -->
 - **上下文台账（可选）**：<!-- 如 `docs/HANDOFF_LEDGER.md`；填 `不启用` 可永久关闭超阈值提示 -->
 - **符号大纲命令（可选，零依赖可省略）**：<!-- 如项目自有骨架脚本 / `ctags` 命令；未声明时自动使用内置搜索或 `rg`/`git grep` -->
-- **节点模型偏好（纯可选，不强制写死模型名）**：默认策略为 `designer`/`reviewer` 同系列 `High`（不默认升 `XHigh`），`implementer` 同系列 `Medium` 封顶（主会话已是 `Medium`/`Low` 则直接继承）。
+- **节点模型偏好（纯可选，不强制写死模型名）**：默认策略为 `designer`/`reviewer` 同系列 `High`（不默认升 `XHigh`；轻量档复审 `reviewer` 同系列 `Medium`），`implementer` 同系列 `Medium` 封顶（主会话已是 `Medium`/`Low` 则直接继承）。
   - <!-- 统一调档示例：`designer` 与 `reviewer` 优先使用同系列 `XHigh` 档位（如 `gemini-4-neon-xhigh`），`implementer` 保持同系列 `Medium`（如 `gemini-4-neon-medium`）。 -->
   - <!-- 按角色分别指定示例：`designer` 用 `gemini-4-neon-xhigh`，`implementer` 用 `gemini-4-neon-low`，`reviewer` 用 `gemini-4-neon-high`。 -->
 ```
