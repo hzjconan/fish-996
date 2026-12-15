@@ -314,4 +314,49 @@ bash "$INSTALL_SH" --target "$t12_dir/cpy" --skill task-implement --mode copy >/
 [ ! -e "$t12_dir/cpy/task-review-loop" ] && [ ! -L "$t12_dir/cpy/task-review-loop" ] || fail "T12b: unexpected task-review-loop copied"
 pass "--list returns all 3 skills and standalone --skill task-implement works in symlink and copy modes"
 
+# 13. Lazy references must resolve even when only one skill is copied.
+for skill in $expected_list; do
+  target="$TMP_ROOT/t13/$skill"
+  bash "$INSTALL_SH" --target "$target" --skill "$skill" --mode copy >/dev/null
+  for doc in "$target/$skill/SKILL.md" "$target/$skill"/references/*.md; do
+    [ -s "$doc" ] || fail "T13: missing document $doc"
+    while IFS= read -r link; do
+      [ -s "$(dirname "$doc")/$link" ] || fail "T13: broken link $link in $doc"
+    done < <(grep -Eo '\]\(\./[^)]*\.md\)' "$doc" | cut -c 3- | sed 's/)$//')
+  done
+done
+pass "Local Markdown links resolve in standalone skill copies"
+
+# 14. The first section must be available locally before any reference lookup.
+for skill in $expected_list; do
+  awk '/^## / { section++ } section == 1' \
+    "$TMP_ROOT/t13/$skill/$skill/SKILL.md" > "$TMP_ROOT/$skill.preflight"
+  [ -s "$TMP_ROOT/$skill.preflight" ] || fail "T14: missing preflight in $skill"
+  cmp -s "$TMP_ROOT/task-handoff.preflight" "$TMP_ROOT/$skill.preflight" ||
+    fail "T14: inconsistent standalone workflow preflight in $skill"
+done
+pass "Standalone entrypoints share the same first-stage routing and effort checks"
+
+# 15. Project-specific role and effort settings survive managed-rule refreshes.
+t15_dir="$TMP_ROOT/t15"
+mkdir -p "$t15_dir"
+cat > "$t15_dir/custom" <<'EOF'
+- 任务模式：独立复审
+- 主会话要求：XHigh
+- 节点模型偏好：实施员 Medium，独立审查员 High
+EOF
+cat > "$t15_dir/AGENTS.md" <<'EOF'
+<!-- fish-996:task-handoff-rules:begin -->
+旧的项目规则
+<!-- fish-996:task-handoff-rules:end -->
+EOF
+cat "$t15_dir/custom" >> "$t15_dir/AGENTS.md"
+cat "$t1_dir/generated.md" "$t15_dir/custom" > "$t15_dir/expected"
+for run in 1 2; do
+  bash "$INSTALL_SH" --with-rules "$t15_dir/AGENTS.md" --update-rules >/dev/null
+  cmp -s "$t15_dir/expected" "$t15_dir/AGENTS.md" ||
+    fail "T15: user workflow settings altered on update $run"
+done
+pass "Repeated rule refreshes preserve project mode and effort overrides"
+
 echo "ALL $PASS_COUNT TESTS PASSED"
