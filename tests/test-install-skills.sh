@@ -341,7 +341,7 @@ pass "Standalone entrypoints share the same first-stage routing and effort check
 t15_dir="$TMP_ROOT/t15"
 mkdir -p "$t15_dir"
 cat > "$t15_dir/custom" <<'EOF'
-- 任务模式：独立复审
+- 任务模式：隔离实施
 - 主会话要求：XHigh
 - 节点模型偏好：实施员 Medium，独立审查员 High
 EOF
@@ -358,5 +358,25 @@ for run in 1 2; do
     fail "T15: user workflow settings altered on update $run"
 done
 pass "Repeated rule refreshes preserve project mode and effort overrides"
+
+# 16. Check the actual role assignments in the installed rules and standalone skills.
+LC_ALL=C sort > "$TMP_ROOT/roles.expected" <<'EOF'
+默认 主会话实施
+主会话实施 主会话 主会话 独立
+隔离实施 主会话 隔离 独立
+全部隔离 隔离 隔离 独立
+EOF
+for rules in "$t1_dir/generated.md" "$TMP_ROOT"/*.preflight; do
+  awk -F'[|]' '
+    /默认「/ { sub(/^.*默认「/, ""); sub(/」.*/, ""); print "默认", $0 }
+    /^\|/ && NF == 6 {
+      gsub(/[[:space:]]/, "")
+      if ($2 != "任务模式" && $2 !~ /^-+$/) print $2, $3, $4, $5
+    }
+  ' "$rules" | LC_ALL=C sort > "$TMP_ROOT/roles.actual"
+  diff -u "$TMP_ROOT/roles.expected" "$TMP_ROOT/roles.actual" ||
+    fail "T16: incorrect default or role assignments in $rules"
+done
+pass "Installed rules and standalone skills agree on all three role assignments"
 
 echo "ALL $PASS_COUNT TESTS PASSED"
