@@ -58,8 +58,14 @@ ln -sf /another link
 ln -sf /missing link
 echo swap >tracked
 [[ $(state) != "$first" ]] || fail 'missed worktree edit'
+# Simulate a coarse filesystem clock. An equal-size rewrite has the same
+# timestamp as the index, so Git must compare contents even on a later copy.
+git config core.trustctime false
+touch -t 200001010000 tracked
 git add tracked
+touch -r tracked .git/index
 echo work >tracked
+touch -r .git/index tracked
 second=$(state --tree)
 [[ "$second" == "T_CUR=$tree "* && "$second" != "$snapshot" && $(state) != "$first" ]] || fail 'missed staged-only edit'
 # A failing command in the middle of the fingerprint must not yield a digest.
