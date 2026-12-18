@@ -20,6 +20,7 @@
 | [`task-handoff`](./skills/task-handoff/SKILL.md) | 核对依赖和接口，起草、修订和定稿执行单 | 规划下一步，准备可独立实施的任务 |
 | [`task-implement`](./skills/task-implement/SKILL.md) | 核验授权、按分工实施与返工、核实最终门禁 | 定稿开工、独立需求、外审返工 |
 | [`task-review-loop`](./skills/task-review-loop/SKILL.md) | 独立只读复审，核验快照与六类风险，最多 5 轮 | 实施或返工后、确认验收前 |
+| [`brainstorm`](./skills/brainstorm/SKILL.md) | 多个独立 Agent 发散、匿名交叉质疑、综合收敛，可跨模型调用 Codex / Antigravity CLI | 方案选型、排障假设、产品点子 |
 
 ## 日常使用
 
@@ -118,6 +119,24 @@ python3 -I -B .agents/skills/task-implement/scripts/codex-effort.py
 
 使用复制安装的项目需更新整个 skill 目录，包含 `scripts/` 和 `references/`。在本仓库可运行 `bash tests/test-review-state.sh` 检查安装后的两种模式。
 
+## 🧠 多 Agent 头脑风暴（brainstorm）
+
+`brainstorm` 独立于上面的任务工作流，无需等级检查，也不走执行单。直接描述问题即可：
+
+> 头脑风暴一下：文章收藏该用本地存储还是服务端同步？
+>
+> 跨模型头脑风暴，opus、codex、gemini 各一个，全员 xhigh：线上偶发 502 的根因
+>
+> 头脑风暴一下缓存方案，让 gemini 当风险怀疑者
+
+- **流程**：默认 3 名参与者、2 轮质疑。第 0 轮各自独立作答、互不可见，随后匿名（A/B/C）交叉质疑，最后由主会话综合。主会话不参与发言，保留分歧，不替你拍板。
+- **来源**：默认使用宿主原生子代理。你要求跨模型或原生节点不够时，才调用 `codex exec`（`-s read-only`）或 `agy`（`--mode plan`），一律只读。
+- **说人话即可**：模型和等级用自然语言说，如「opus 高」「两个 claude 一个 gemini」「怀疑者用 codex」「全员拉满」。开头不用管谁坐哪个位置。每次分派前都会列出阵容表供你确认，有歧义时给出选项。
+- **A/B/C 是什么**：阵容表和报告里的匿名席位代号，不是角色。每个代号对应一个视角加一个模型。质疑轮里，参与者只看到代号，看不到彼此用的模型。确认阵容时可以按代号修改，如「C 换成 sonnet」。
+- **等级**：全员统一，默认 High。来源不支持时，在确认阵容时让你选降档、忽略或换来源，跳过就按推荐项继续。
+- **失败**：独立参与者不足 2 名时直接停下，给出修复命令（如 `codex login`、`agy login`）。修复后说「继续」，从中断的轮次接着跑，不会退化为单会话自问自答。
+- **产出**：默认只在聊天中输出，说「保存」才写入 `docs/brainstorms/`。
+
 ## 🚀 安装与升级方式
 
 ### 方式 1：使用 `npx skills` 一键安装（推荐，跨工具/跨平台通用）
@@ -129,6 +148,7 @@ npx skills add hzjconan/fish-996
 npx skills add hzjconan/fish-996 --skill task-handoff
 npx skills add hzjconan/fish-996 --skill task-implement
 npx skills add hzjconan/fish-996 --skill task-review-loop
+npx skills add hzjconan/fish-996 --skill brainstorm
 ```
 
 ### 方式 2：Antigravity 原生 `skills.json` 零拷贝引用（`git pull` 即全局更新）
@@ -138,7 +158,7 @@ npx skills add hzjconan/fish-996 --skill task-review-loop
   "entries": [
     {
       "path": "~/workspace/fish-996/skills",
-      "include_only": ["task-handoff", "task-implement", "task-review-loop"]
+      "include_only": ["task-handoff", "task-implement", "task-review-loop", "brainstorm"]
     }
   ]
 }
