@@ -1,0 +1,295 @@
+"""One foreground implementation turn. Never retain the event stream."""
+import argparse
+import fcntl
+import json
+import os
+from pathlib import Path
+import re
+import selectors
+import signal
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+import uuid
+
+ROOT = Path.cwd().resolve()
+SKILL = Path(__file__).resolve().parents[1]
+PROTOCOL = SKILL / "references/implementer-protocol.md"
+PROBE = SKILL / "scripts/codex-effort.py"
+ENV = ("HOME", "PATH", "TMPDIR", "LANG", "LC_ALL", "CARGO_HOME", "RUSTUP_HOME",
+       "CARGO_TARGET_DIR", "npm_config_cache", "CARGO_NET_OFFLINE", "npm_config_offline",
+       "NPM_CONFIG_OFFLINE", "DEVELOPER_DIR")
+GATE = r"(?:unit|test|lint|typecheck|build|diff|integration|format|docs|check)"
+TASK = r"(?:[a-zA-Z0-9_-][a-zA-Z0-9_.-]{0,119}/){0,12}[a-zA-Z0-9_-][a-zA-Z0-9_.-]{0,119}\.md"
+LOG_PREFIX = "/tmp/task-check."
+RECORD_PREFIX = "task-worker-"
+EXAMPLE = "unit"
+GATE_HINT = "按任务将实际门禁归为 unit、test、lint、typecheck、build、diff、integration、format、docs、check，原命令和计数行写入日志。"
+TEST_GATES = {"unit", "test", "integration"}
+REASONS = ("none", "permission", "network", "missing-tool", "timeout", "test", "scope",
+           "level", "contract", "other")
+
+
+def require(ok):
+    if not ok:
+        raise ValueError()
+
+
+def check_log(path):
+    require(re.fullmatch(re.escape(LOG_PREFIX) + r"[a-zA-Z0-9_-]{6,16}", path))
+    info = os.lstat(path)
+    require(stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid()
+            and stat.S_IMODE(info.st_mode) == 0o600 and info.st_size > 0)
+
+
+def session(value):
+    require(isinstance(value, str) and str(uuid.UUID(value)) == value)
+    return value
+
+
+def validate(args):
+    require(Path.cwd().resolve() == ROOT and re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.-]{0,95}", args.model))
+    if args.client == "gemini" and args.model == "gemini-helium-high":
+        require(args.effort == "high")
+    require(1 <= args.timeout <= 14400)
+    require(PROTOCOL.is_file() and PROBE.is_file())
+    require(re.fullmatch(TASK, args.task) and len(args.task) <= 512)
+    task = ROOT / args.task
+    require(task.resolve() == task and task.is_file())
+    require((args.resume is None) == (args.record is None))
+    identity = dict(client=args.client, model=args.model, effort=args.effort, task=args.task)
+    if args.resume is not None:
+        path = Path(args.record)
+        require(re.fullmatch(r"/tmp/" + re.escape(RECORD_PREFIX) + r"[a-zA-Z0-9_-]+", args.record))
+        with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)) as f:
+            info = os.fstat(f.fileno())
+            require(stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid()
+                    and stat.S_IMODE(info.st_mode) == 0o600 and info.st_size <= 16384)
+            old = json.load(f)
+        require(old["session"] == session(args.resume) and old["request"] == identity
+                and old["root"] == str(ROOT))
+    return identity
+
+
+def command(a):
+    verification = ("调度器在 init 核对模型与该型号对应的 high 等级，冲突会中止。"
+                    if a.client == "gemini" and a.model == "gemini-helium-high" else
+                    "开工和续修前先从可信宿主信息核实模型和等级，请求值不能作证。Codex 等级未知依协议检查。")
+    prompt = f"""你是唯一隔离实施员，只按 {a.task} 和 「{PROTOCOL}」执行。Codex 只读等级检查脚本为「{PROBE}」。
+仅加载必要源码和项目规则。实施端 {a.model} 等级 {a.effort}。{verification}无法核实或不符立即停工。禁提权、查其他厂商配置、派发、提交和收口。
+先写测试，自己分析并修复，运行规定门禁，留待独立复审。受阻只报固定门禁及原因。末答只发 JSON，
+示例 {{"status":"done","model":"{a.model}","effort":"{a.effort}","gates":["{EXAMPLE}"],"evidence":[{{"gate":"{EXAMPLE}","count":3,"skip":0,"exit":0,"log":"{LOG_PREFIX}XXXXXXXX"}}],"reason":"none"}}。
+gates 最多12项。{GATE_HINT}
+返工另用 mktemp {LOG_PREFIX}XXXXXXXX 保存去敏的红测命令、失败断言、复测与修复清单，JSON 的 rework 仅填文件路径。
+每项依次填实际执行数（不含跳过）、跳过数、退出码及仓外 0600 非空日志。缺入口也用 mktemp {LOG_PREFIX}XXXXXXXX 保存双流。
+受阻 status=blocked，blocked_gate 填受阻固定门禁（未运行的不列入 gates），reason 取 {','.join(REASONS[1:])}，
+等级或模型无法核实填 unknown。禁止回传原始输出、个人信息或令牌。"""
+    common = ["--model", a.model, "--effort", a.effort]
+    if a.client == "codex":
+        argv = ["codex", "exec", "--sandbox", "workspace-write", "--ignore-user-config",
+                *common, "--json"]
+        if a.resume:
+            argv += ["resume", a.resume]
+        else:
+            argv += ["--no-subagents", "--no-read-memories"]
+    else:
+        argv = ["agy", "--no-server", "--sandbox", *common, "--disable-slash-commands",
+                "--output-format", "stream-json"]
+        if a.resume:
+            argv += ["--conversation", a.resume]
+        argv += ["-p"]
+    return [*argv, prompt]
+
+
+class Events:
+    def __init__(self, args):
+        self.args = args
+        self.sid = self.answer = None
+        self.complete = False
+        self.observed = set()
+
+    def check(self, fields, *, observe=True):
+        for key in ("model", "effort", "reasoning_effort"):
+            if key in fields:
+                require(fields[key] == (self.args.model if key == "model" else self.args.effort))
+                if observe:
+                    self.observed.add("model" if key == "model" else "effort")
+
+    def accept(self, e):
+        codex = self.args.client == "codex"
+        kind = e["type" if codex else "event"]
+        require(isinstance(kind, str) and not self.complete and not e.get("error")
+                and kind not in ("turn.failed", "error", "failed"))
+        if kind == ("thread.started" if codex else "init"):
+            require(self.sid is None)
+            self.check(e)
+            if not codex:
+                require(e["init"]["model"] == self.args.model)
+                self.check(e["init"])
+                if self.args.model == "gemini-helium-high":
+                    self.observed.add("effort-from-model")
+            sid = session(e["thread_id" if codex else "conversation_id"])
+            require(not self.args.resume or self.args.resume == sid)
+            self.sid = sid
+            return
+        require(self.sid and e.get("conversation_id", self.sid) == self.sid
+                and e.get("thread_id", self.sid) == self.sid)
+        # Validate intermediate metadata without treating tool events as host evidence.
+        self.check(e, observe=kind == ("turn.completed" if codex else "result"))
+        if codex and kind != "turn.completed":
+            self.answer = None  # Any subsequent work invalidates the previous message.
+        if codex and kind == "item.completed" and e["item"]["type"] == "agent_message":
+            self.answer = e["item"]["text"]
+        elif codex and kind == "turn.completed":
+            self.complete = True
+        elif not codex and kind == "result":
+            result = e["result"]
+            self.check(result)
+            require(result["status"] == "SUCCESS" and result["conversation_id"] == self.sid)
+            self.answer = result["response"]
+            self.complete = True
+
+    def report(self):
+        require(self.complete and isinstance(self.answer, str) and len(self.answer) <= 4096)
+        data = json.loads(self.answer)
+        status, reason = data["status"], data["reason"]
+        require(status in ("done", "blocked") and reason in REASONS
+                and (reason == "none") == (status == "done"))
+        if reason == "level":
+            verified = "unverified"
+        else:
+            require(data["model"] == self.args.model and data["effort"] == self.args.effort)
+            verified = ("client-init" if "effort-from-model" in self.observed
+                        else "worker-reported")
+        gates, evidence = data["gates"], data.get("evidence", [])
+        require(isinstance(gates, list) and len(gates) <= 12 and (gates or status == "blocked")
+                and all(re.fullmatch(GATE, g) for g in gates))
+        blocked = data.get("blocked_gate")
+        require(blocked is None or (status == "blocked" and re.fullmatch(GATE, blocked)))
+        require(isinstance(evidence, list) and len(evidence) == len(gates))
+        checked = []
+        for gate, row in zip(gates, evidence):
+            require(row["gate"] == gate)
+            count, skip, code, log = (row[k] for k in ("count", "skip", "exit", "log"))
+            require(all(type(n) is int and 0 <= n <= 9999999 for n in (count, skip, code)))
+            require(code <= 255)
+            check_log(log)
+            if status == "done":
+                require(code == 0)
+                if gate in TEST_GATES:
+                    require(count > 0)
+            checked.append(dict(gate=gate, count=count, skip=skip, exit=code, log=log))
+        rework = data.get("rework")
+        if rework is not None:
+            check_log(rework)
+        return dict(status=status, reason=reason, gates=gates, evidence=checked, rework=rework,
+                    blocked_gate=blocked, verification=verified)
+
+
+def consume(proc, events, timeout):
+    deadline = time.monotonic() + timeout
+    pending = bytearray()
+    with selectors.DefaultSelector() as selector:
+        selector.register(proc.stdout, selectors.EVENT_READ)
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0 or not selector.select(remaining):
+                raise TimeoutError()
+            chunk = os.read(proc.stdout.fileno(), 65536)
+            if not chunk:
+                break
+            pending.extend(chunk)
+            lines = pending.split(b"\n")
+            pending = lines.pop()
+            require(len(pending) < 8*1024*1024)
+            for line in lines:
+                if line.strip():
+                    events.accept(json.loads(bytes(line)))
+        if pending.strip():
+            events.accept(json.loads(bytes(pending)))
+    return proc.wait(timeout=max(0, deadline-time.monotonic()))
+
+
+def execute(args, identity):
+    events = Events(args)
+    state = dict(status="error", reason="protocol", exit=None, verification="unverified")
+    try:
+        env = {k: os.environ[k] for k in ENV if k in os.environ}
+        proc = subprocess.Popen(command(args), env=env, start_new_session=True,
+                                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                stderr=subprocess.DEVNULL)
+        try:
+            state["exit"] = consume(proc, events, args.timeout)
+        finally:
+            # The session leader can exit while a tool still runs with closed pipes.
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            finally:
+                proc.stdout.close()
+                state["exit"] = proc.wait(timeout=2)
+        if state["exit"] == 0:
+            state.update(events.report())
+        else:
+            state["reason"] = "client"
+    except (TimeoutError, subprocess.TimeoutExpired):
+        state["reason"] = "timeout"
+    except KeyboardInterrupt:
+        state["reason"] = "interrupted"
+    except OSError:
+        state["reason"] = "launch"
+    except (TypeError, ValueError, KeyError, AttributeError, RecursionError, IndexError):
+        pass
+    state.update(session=events.sid, observed=sorted(events.observed))
+    with tempfile.NamedTemporaryFile("w", dir="/tmp", prefix=RECORD_PREFIX, delete=False) as f:
+        json.dump(dict(state, root=str(ROOT), request=identity), f)
+    evidence = state.pop("evidence", [])
+    if evidence:
+        state["first_log"] = evidence[0]["log"]
+    state["record"] = f.name
+    return state
+
+
+def main():
+    parser = argparse.ArgumentParser(allow_abbrev=False)
+    parser.add_argument("client", choices=["codex", "gemini"])
+    parser.add_argument("--model", required=True)
+    parser.add_argument("--effort", required=True, choices=["low", "medium", "high", "xhigh"])
+    parser.add_argument("--task", required=True)
+    parser.add_argument("--resume")
+    parser.add_argument("--record")
+    parser.add_argument("--timeout", type=int, default=1800)
+    parser.add_argument("--run", action="store_true")
+    args = parser.parse_args()
+    try:
+        identity = validate(args)
+    except (ValueError, OSError, TypeError, KeyError, RecursionError):
+        parser.error("invalid model, task, timeout or resume evidence")
+    if not args.run:
+        print(json.dumps(dict(identity, status="preview", session=args.resume, timeout=args.timeout)))
+        return 0
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
+    root = ROOT.stat()
+    # Shared lock name also used by existing project adapters.
+    path = f"/tmp/mm-worker-{root.st_dev}-{root.st_ino}.lock"
+    try:
+        with os.fdopen(os.open(path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK,
+                               0o600), "r+") as lock:
+            info = os.fstat(lock.fileno())
+            require(stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid()
+                    and info.st_nlink == 1 and stat.S_IMODE(info.st_mode) == 0o600)
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            result = execute(args, identity)
+    except BlockingIOError:
+        result = dict(status="blocked", reason="busy", exit=None)
+    except (ValueError, OSError):
+        result = dict(status="error", reason="lock-or-record", exit=None)
+    print(json.dumps(result))
+    return {"done": 0, "blocked": 2, "error": 1}[result["status"]]
+
+
+if __name__ == "__main__":
+    sys.exit(main())

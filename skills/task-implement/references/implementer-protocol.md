@@ -1,6 +1,6 @@
 # 隔离实施员协议
 
-只向 @coordinator 回报，不读 SKILL.md，不联系审查员或派生节点。遵守 brief 全部红线和不做清单。禁止暂存、write-tree、提交、推送、打标签、切分支、破坏性 Git 操作、勾任务、改台账或写复审记录。
+只向 @coordinator 回报，不再询问实施方。跨端调度采用 brief 规定的 JSON 末答，详细证据保留在指定私有日志中。不读 SKILL.md，不联系审查员或派生节点。遵守 brief 全部红线和不做清单。禁止暂存、write-tree、提交、推送、打标签、切分支、破坏性 Git 操作、勾任务、改台账或写复审记录。
 
 Codex CLI 实施员开工或续修前，按宿主或可信调度器的实际运行信息核对**自身**等级。未提供时运行 `python3 -I -B "<本技能目录>/scripts/codex-effort.py"`。只采信退出 0 的等级。与 brief 的实施员目标（默认 Medium）不符或仍未知时立即向 @coordinator 发 [blocked]，不写文件。回报实际等级，不套用主会话 High 门槛。
 
