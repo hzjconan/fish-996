@@ -292,11 +292,11 @@ for bad_file in "$t11_dir/missing_end.md" "$t11_dir/missing_begin.md" "$t11_dir/
 done
 pass "Malformed markers fail closed with zero disk modification on both --with-rules and --update-rules"
 
-# 12. Positive: --list outputs all 4 skills and --skill task-implement installs standalone in symlink & copy modes
+# 12. Positive: --list outputs all 5 skills and --skill task-implement installs standalone in symlink & copy modes
 t12_dir="$TMP_ROOT/t12"
 mkdir -p "$t12_dir"
 list_out="$(bash "$INSTALL_SH" --list | LC_ALL=C sort)"
-expected_list="$(printf 'brainstorm\ntask-handoff\ntask-implement\ntask-review-loop')"
+expected_list="$(printf 'brainstorm\ntask-check\ntask-handoff\ntask-implement\ntask-review-loop')"
 task_skills="$(printf 'task-handoff\ntask-implement\ntask-review-loop')"
 [ "$list_out" = "$expected_list" ] || fail "T12: --list mismatch; got: $list_out"
 
@@ -313,7 +313,7 @@ bash "$INSTALL_SH" --target "$t12_dir/cpy" --skill task-implement --mode copy >/
 [ -s "$t12_dir/cpy/task-implement/references/implementer-protocol.md" ] || fail "T12b: copied implementer-protocol.md missing or empty"
 [ ! -e "$t12_dir/cpy/task-handoff" ] && [ ! -L "$t12_dir/cpy/task-handoff" ] || fail "T12b: unexpected task-handoff copied"
 [ ! -e "$t12_dir/cpy/task-review-loop" ] && [ ! -L "$t12_dir/cpy/task-review-loop" ] || fail "T12b: unexpected task-review-loop copied"
-pass "--list returns all 4 skills and standalone --skill task-implement works in symlink and copy modes"
+pass "--list returns all 5 skills and standalone --skill task-implement works in symlink and copy modes"
 
 # 13. Lazy references must resolve even when only one skill is copied.
 for skill in $expected_list; do
@@ -391,5 +391,14 @@ grep -Fq "不需要也不允许加 \`--dangerously-*\`" "$bs_dir/references/cli-
 grep -Fq "不由主会话扮演参与者" "$bs_dir/SKILL.md" || fail "T17: brainstorm must forbid main-session role-play fallback"
 grep -Fq "docs/brainstorms/" "$bs_dir/SKILL.md" || fail "T17: brainstorm save path missing"
 pass "brainstorm keeps read-only CLI flags, no role-play fallback and explicit save path"
+
+
+legacy="$TMP_ROOT/legacy"
+bash "$INSTALL_SH" --target "$legacy" --mode copy --skill task-handoff --skill task-implement --skill task-review-loop >/dev/null
+for skill in $task_skills; do
+  [ -s "$legacy/$skill/SKILL.md" ] || fail "missing $skill"
+done
+[ ! -e "$legacy/task-check" ] || fail "task-check should be optional"
+pass "Explicit legacy selection stays independent"
 
 echo "ALL $PASS_COUNT TESTS PASSED"

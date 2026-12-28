@@ -27,6 +27,8 @@ description: Implement an approved handoff, standalone task or review fixes dire
 
 ## 项目规范
 
+已选装 task-check 且有项目清单时，可按单运行核实过的 ID，复查 result 和日志。无技能或清单沿用原入口。受限项交给另行授权的宿主。
+
 先只读核对根目录 AGENTS.md / CLAUDE.md / GEMINI.md，继承路径、只读基线、副作用、门禁（未约定按技术栈探测）、模型与收口要求。同一会话复用未变的规范和已知路径。地图与台账仅作线索。地图仅用项目指定路径或 `docs/CODEBASE_MAP.md`，不自动探测 ARCHITECTURE.md。验收确认前不 commit、push、勾任务或改 HANDOFF_LEDGER.md。禁止破坏性 Git 操作。
 
 ## 开工与分流

@@ -27,6 +27,8 @@ description: Review implementation or rework before acceptance with an isolated 
 
 ## 项目规范
 
+已选装 task-check 且有项目清单时，协调端按运行编号核对 result、源码与实际日志，必要时另起获准验证。无技能或清单沿用原流程。
+
 先只读核对根目录 AGENTS.md / CLAUDE.md / GEMINI.md，继承路径、只读基线、副作用、门禁、模型与收口约束。同会话复用已核实且未变的规范、执行单与门禁结果，跨轮只补差量。地图和台账仅用项目指定路径或 docs/CODEBASE_MAP.md、docs/HANDOFF_LEDGER.md。用户确认验收前不 commit、push、勾任务或改台账。
 
 ## 送审

@@ -27,6 +27,8 @@ description: Plan the next task, draft or revise a handoff, or freeze it after a
 
 ## 项目规范
 
+项目已选装 task-check 且有清单时，核对 list 和实际脚本，在执行单写明固定 ID、执行权限和验收证据。缺少任一项沿用项目原入口。
+
 先只读核对仓库根目录 `AGENTS.md` / `CLAUDE.md` / `GEMINI.md`，继承禁读禁改、只读基线、副作用限制、追踪源、门禁、附加产出、大纲命令与模型偏好。同一会话可复用已核实且未变的规范。项目路径优先，默认用 `docs/handoffs/<task>-handoff.md`、可选 `docs/CODEBASE_MAP.md` 和 `docs/HANDOFF_LEDGER.md`。不自动探测 `ARCHITECTURE.md`。声明「上下文台账：不启用」则跳过台账及提示。
 
 核实红线后，由实际设计者同轮读模板、Git 基线（分支、HEAD、状态）、任务源与已知相关切片，未知范围先定位。用户已明确授权按推荐项定稿且无未决问题时，一次写入定稿并合并汇报，跳过中间草稿。交接时注明所选任务模式，保留自动升级标记。主会话将本 Story 实施方答复或「待确认」交给设计者记录。定稿后才获答复时随开工交接补记，不要求重做设计。

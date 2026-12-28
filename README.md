@@ -19,6 +19,7 @@
 | :--- | :--- | :--- |
 | [`task-handoff`](./skills/task-handoff/SKILL.md) | 核对依赖和接口，起草、修订和定稿执行单 | 规划下一步，准备可独立实施的任务 |
 | [`task-implement`](./skills/task-implement/SKILL.md) | 核验授权、按分工实施与返工、核实最终门禁 | 定稿开工、独立需求、外审返工 |
+| [`task-check`](./skills/task-check/SKILL.md) | 可选的固定验证入口与机器证据 | 项目配置存在并经审核时按 ID 执行 |
 | [`task-review-loop`](./skills/task-review-loop/SKILL.md) | 独立只读复审，核验快照与六类风险，最多 5 轮 | 实施或返工后、确认验收前 |
 | [`brainstorm`](./skills/brainstorm/SKILL.md) | 多个独立 Agent 发散、匿名交叉质疑、综合收敛，可跨模型调用 Codex / Antigravity CLI | 方案选型、排障假设、产品点子 |
 
@@ -154,6 +155,7 @@ npx skills add hzjconan/fish-996
 npx skills add hzjconan/fish-996 --skill task-handoff
 npx skills add hzjconan/fish-996 --skill task-implement
 npx skills add hzjconan/fish-996 --skill task-review-loop
+npx skills add hzjconan/fish-996 --skill task-check
 npx skills add hzjconan/fish-996 --skill brainstorm
 ```
 
@@ -164,7 +166,7 @@ npx skills add hzjconan/fish-996 --skill brainstorm
   "entries": [
     {
       "path": "~/workspace/fish-996/skills",
-      "include_only": ["task-handoff", "task-implement", "task-review-loop", "brainstorm"]
+      "include_only": ["task-handoff", "task-implement", "task-review-loop", "task-check", "brainstorm"]
     }
   ]
 }
@@ -196,3 +198,8 @@ npx skills add hzjconan/fish-996 --skill brainstorm
 
 ---
 *Made with ☕ and the desire to clock out on time.*
+
+
+## 可选的项目验证
+
+从本仓运行 `bash scripts/install-skills.sh --target /path/to/repo/.agents/skills --skill task-check --mode copy`。也支持 symlink。在目标 Git 仓根审核并配置 [固定 ID 和计数](./skills/task-check/references/contract.md)，再运行 `python3 -I -B .agents/skills/task-check/scripts/task-check.py list`。按 [运行示例](./skills/task-check/SKILL.md) 获取私有证据。没有安装或没有清单时沿用项目原入口。无需全局安装、额外规则文件或更改既有分工。

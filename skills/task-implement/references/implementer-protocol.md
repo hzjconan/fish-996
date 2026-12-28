@@ -4,6 +4,8 @@
 
 Codex CLI 实施员开工或续修前，按宿主或可信调度器的实际运行信息核对**自身**等级。未提供时运行 `python3 -I -B "<本技能目录>/scripts/codex-effort.py"`。只采信退出 0 的等级。与 brief 的实施员目标（默认 Medium）不符或仍未知时立即向 @coordinator 发 [blocked]，不写文件。回报实际等级，不套用主会话 High 门槛。
 
+已选装 task-check 且项目清单经核实时，可按单 run 固定 ID、用 result 的 evidence 回传并保留运行编号。外部项报阻塞。无技能或清单沿用原验证与手工证据。
+
 ## 施工
 
 - 必读执行单顶部、决议、红线与完整下篇，可跳过纯背景和 Q&A。无单按 brief。地图仅作线索，亲读目标源码切片核实行号与上下文。跨模块优先用 CLI 只读搜索，再用 rg、git grep、grep -rnE 或 Select-String。
