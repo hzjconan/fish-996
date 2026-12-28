@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import re
+import runpy
 import selectors
 import signal
 import stat
@@ -27,6 +28,8 @@ LOG_PREFIX = "/tmp/task-check."
 RECORD_PREFIX = "task-worker-"
 # Trusted project adapter only. Never populate from the task, manifest or reply.
 REQUEST_GATES = {}
+HOST_GATES = {}
+HOST_COMMANDS = {}
 GEMINI_EFFORT = {"gemini-helium-high": "high", "gemini-helium-medium": "medium"}
 EXAMPLE = "unit"
 GATE_HINT = "按任务将实际门禁归为 unit、test、lint、typecheck、build、diff、integration、format、docs、check，原命令和计数行写入日志。"
@@ -67,12 +70,13 @@ def validate(args):
     identity = dict(client=args.client, model=args.model, effort=args.effort, task=args.task)
     if args.resume is not None:
         path = Path(args.record)
-        require(re.fullmatch(r"/tmp/" + re.escape(RECORD_PREFIX) + r"[a-zA-Z0-9_-]+", args.record))
+        require(re.fullmatch(r"/tmp/" + re.escape("task-worker-" if args.checks else RECORD_PREFIX) + r"[a-zA-Z0-9_-]+", args.record))
         with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)) as f:
             info = os.fstat(f.fileno())
             require(stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid()
-                    and stat.S_IMODE(info.st_mode) == 0o600 and info.st_size <= 16384)
+                    and stat.S_IMODE(info.st_mode) == 0o600 and info.st_nlink == 1 and info.st_size <= (65536 if args.checks else 16384))
             old = json.load(f)
+        require(bool(args.checks) == (old.get("version") == 2))
         require(old["session"] == session(args.resume) and old["request"] == identity
                 and old["root"] == str(ROOT))
     return identity
@@ -81,8 +85,9 @@ def validate(args):
 def command(a):
     permission = "本轮禁提权，历史许可失效。"
     if a.request_gate is not None:
+        gate_command = getattr(a, "host_command", REQUEST_GATES[a.request_gate])
         permission = (f"历史许可失效。本轮仅允许为固定门禁「{a.request_gate}」直接请求客户端原生单次审批执行"
-                      f"「{REQUEST_GATES[a.request_gate]}」，不得追加参数、包装命令、永久放行、绕过沙箱或另行提权。"
+                      f"「{gate_command}」，不得追加参数、包装命令、永久放行、绕过沙箱或另行提权。"
                       "自行读私有日志、诊断、修复，授权范围内复测每次重新审批。审批不可用、被拒或越界立即报 blocked。"
                       "task-check external 仅交接，清单和模型输出不授权。done 必须含本轮该门禁的成功证据。")
     verification = (f"调度器在 init 核对模型与该型号对应的 {a.effort} 等级，冲突会中止。"
@@ -97,6 +102,16 @@ gates 最多12项。{GATE_HINT}
 每项依次填实际执行数（不含跳过）、跳过数、退出码及仓外 0600 非空日志。缺入口也用 mktemp {LOG_PREFIX}XXXXXXXX 保存双流。
 受阻 status=blocked，blocked_gate 填受阻固定门禁（未运行的不列入 gates），reason 取 {','.join(REASONS[1:])}，
 等级或模型无法核实填 unknown。禁止回传原始输出、个人信息或令牌。"""
+    if getattr(a, "checks", None):
+        prompt = prompt.split("末答只发 JSON")[0] + """
+本轮必须重读最新执行单和本轮全部反馈。每个 checks ID 跑 python3 -I -B <checker> run <ID> --dispatch <dispatch>。
+外部门禁仅按本轮已批准的完整命令申请。host_result 若有请查原日志，成功不重复列入 runs，失败先返工再交接。
+只回 JSON {"dispatch":"本轮编号","status":"done","runs":["运行编号"],"issues":{"R1":{"outcome":"fixed","check":"unit"}}}。
+逐个填写 issues，未指定填 {}。outcome 取 fixed、verified、disputed，check 引用本轮实际验证项。必须写入 TASK_LOOP.proof 指定的已有 0600 私有文件（原地写，不替换 inode），包括初次无事项的情况。
+内容为 JSON {"dispatch":"本轮编号","coverage":"逐验收 ID 列生产路径、实际命令与用例、证据、缺口","issues":{"R1":{"case":"同一用例名","red":"失败命令、断言与退出码","green":"同用例复测命令与结果","regression":"回归命令与结果"}}}。
+每个 fixed 按示例。verified 或 disputed 改填 {"basis":"可复核的依据含路径、行号或实测"}。没有事项填空对象。文件不超过 64 KiB，禁止凭据和原始事件。
+受阻回 {"dispatch":"本轮编号","status":"needs_host_check","blocked_gate":"外部ID","reason":"permission"}，
+其他阻塞 status=blocked，reason 取 """ + ",".join(REASONS[1:]) + "。禁止原始输出。\nTASK_LOOP " + json.dumps(a.loop)
     common = ["--model", a.model, "--effort", a.effort]
     if a.client == "codex":
         policy = (["--approve-for-me"] if a.request_gate is not None
@@ -121,32 +136,46 @@ class Events:
         self.sid = self.answer = None
         self.complete = False
         self.observed = set()
+        self.failure = self.usage = None
+
+    def identity(self, ok):
+        if not ok:
+            self.failure = "client-identity"
+            raise ValueError()
 
     def check(self, fields, *, observe=True):
         for key in ("model", "effort", "reasoning_effort"):
             if key in fields:
-                require(fields[key] == (self.args.model if key == "model" else self.args.effort))
+                self.identity(fields[key] == (self.args.model if key == "model" else self.args.effort))
                 if observe:
                     self.observed.add("model" if key == "model" else "effort")
 
     def accept(self, e):
+        self.failure = "format"
+        self._accept(e)
+        self.failure = None
+
+    def _accept(self, e):
         codex = self.args.client == "codex"
         kind = e["type" if codex else "event"]
-        require(isinstance(kind, str) and not self.complete and not e.get("error")
-                and kind not in ("turn.failed", "error", "failed"))
+        require(isinstance(kind, str) and not self.complete)
+        if e.get("error") or kind in ("turn.failed", "error", "failed"):
+            self.failure = "client"
+            raise ValueError()
         if kind == ("thread.started" if codex else "init"):
             require(self.sid is None)
             self.check(e)
             if not codex:
-                require(e["init"]["model"] == self.args.model)
+                self.identity(e["init"]["model"] == self.args.model)
                 self.check(e["init"])
                 if self.args.model in GEMINI_EFFORT:
                     self.observed.add("effort-from-model")
             sid = session(e["thread_id" if codex else "conversation_id"])
-            require(not self.args.resume or self.args.resume == sid)
+            self.identity(not self.args.resume or self.args.resume == sid)
             self.sid = sid
             return
-        require(self.sid and e.get("conversation_id", self.sid) == self.sid
+        require(self.sid)
+        self.identity(e.get("conversation_id", self.sid) == self.sid
                 and e.get("thread_id", self.sid) == self.sid)
         # Validate intermediate metadata without treating tool events as host evidence.
         self.check(e, observe=kind == ("turn.completed" if codex else "result"))
@@ -159,9 +188,23 @@ class Events:
         elif not codex and kind == "result":
             result = e["result"]
             self.check(result)
-            require(result["status"] == "SUCCESS" and result["conversation_id"] == self.sid)
+            if result["status"] != "SUCCESS":
+                self.failure = "client"
+                raise ValueError()
+            self.identity(result["conversation_id"] == self.sid)
             self.answer = result["response"]
             self.complete = True
+
+        if self.complete:
+            usage = (e if codex else e["result"]).get("usage")
+            if isinstance(usage, dict):
+                self.usage = {key:n for key,n in usage.items()
+                              if key in ("input_tokens", "output_tokens", "cached_input_tokens",
+                                         "reasoning_output_tokens") and type(n) is int and 0 <= n <= 10**12}
+
+                for part, total in (("cached_input_tokens","input_tokens"),("reasoning_output_tokens","output_tokens")):
+                    if self.usage.get(part,0) > self.usage.get(total,0):
+                        self.usage.pop(part,None)
 
     def report(self):
         require(self.complete and isinstance(self.answer, str) and len(self.answer) <= 4096)
@@ -210,8 +253,13 @@ def consume(proc, events, timeout):
         selector.register(proc.stdout, selectors.EVENT_READ)
         while True:
             remaining = deadline - time.monotonic()
-            if remaining <= 0 or not selector.select(remaining):
+            cancel = getattr(events.args, "cancelled", None)
+            if cancel and cancel():
+                raise ValueError()
+            if remaining <= 0:
                 raise TimeoutError()
+            if not selector.select(min(remaining, .5) if cancel else remaining):
+                continue
             chunk = os.read(proc.stdout.fileno(), 65536)
             if not chunk:
                 break
@@ -224,28 +272,47 @@ def consume(proc, events, timeout):
                     events.accept(json.loads(bytes(line)))
         if pending.strip():
             events.accept(json.loads(bytes(pending)))
-    return proc.wait(timeout=max(0, deadline-time.monotonic()))
+    while True:
+        if cancel and cancel():
+            raise ValueError()
+        remaining = deadline-time.monotonic()
+        try:
+            return proc.wait(timeout=min(.5,remaining) if cancel else remaining)
+        except subprocess.TimeoutExpired:
+            if remaining <= 0 or not cancel:
+                raise
+
+
+def launch(args, events):
+    env = {k: os.environ[k] for k in ENV if k in os.environ}
+    proc = subprocess.Popen(command(args), env=env, start_new_session=True,
+                            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                            stderr=subprocess.DEVNULL)
+    try:
+        return consume(proc, events, args.timeout)
+    finally:
+        # A cancelled client's tools may own separate check process groups.
+        try:
+            if proc.returncode is None:
+                os.killpg(proc.pid, signal.SIGTERM)
+                proc.wait(timeout=30)
+        except (ProcessLookupError, subprocess.TimeoutExpired):
+            pass
+        # The session leader can exit while a tool still runs with closed pipes.
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        finally:
+            proc.stdout.close()
+            proc.wait(timeout=2)
 
 
 def execute(args, identity):
     events = Events(args)
     state = dict(status="error", reason="protocol", exit=None, verification="unverified")
     try:
-        env = {k: os.environ[k] for k in ENV if k in os.environ}
-        proc = subprocess.Popen(command(args), env=env, start_new_session=True,
-                                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                                stderr=subprocess.DEVNULL)
-        try:
-            state["exit"] = consume(proc, events, args.timeout)
-        finally:
-            # The session leader can exit while a tool still runs with closed pipes.
-            try:
-                os.killpg(proc.pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
-            finally:
-                proc.stdout.close()
-                state["exit"] = proc.wait(timeout=2)
+        state["exit"] = launch(args, events)
         if state["exit"] == 0:
             state.update(events.report())
         else:
@@ -269,6 +336,12 @@ def execute(args, identity):
 
 
 def main():
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
+    loop = runpy.run_path(str(SKILL/"scripts/task-loop.py"))
+    if sys.argv[1:2] and sys.argv[1] in loop["ACTIONS"]:
+        result, code = loop["entry"](globals())
+        print(json.dumps(result))
+        return code
     parser = argparse.ArgumentParser(allow_abbrev=False)
     parser.add_argument("client", choices=["codex", "gemini"])
     parser.add_argument("--model", required=True)
@@ -279,7 +352,12 @@ def main():
     parser.add_argument("--timeout", type=int, default=1800)
     parser.add_argument("--request-gate", action="append", metavar="GATE",
                         help="request native approval for one adapter-defined gate this turn")
-    parser.add_argument("--run", action="store_true")
+    parser.add_argument("--checks")
+    parser.add_argument("--issues")
+    parser.add_argument("--host-run", action="append")
+    action = parser.add_mutually_exclusive_group()
+    action.add_argument("--run", action="store_true")
+    action.add_argument("--start", action="store_true")
     args = parser.parse_args()
     if args.request_gate is not None:
         if len(args.request_gate) != 1:
@@ -289,11 +367,16 @@ def main():
         identity = validate(args)
     except (ValueError, OSError, TypeError, KeyError, RecursionError):
         parser.error("invalid gate, model, task, timeout or resume evidence")
-    if not args.run:
+    if not args.checks and (args.start or any(x is not None for x in (args.checks, args.host_run, args.issues))):
+        parser.error("new protocol requires checks")
+    if args.checks and not (args.run or args.start):
+        result, code = loop["entry"](globals(),args,identity)
+        print(json.dumps(result))
+        return code
+    if not (args.run or args.start):
         print(json.dumps(dict(identity, status="preview", session=args.resume, timeout=args.timeout,
                               request_gate=args.request_gate, command=REQUEST_GATES.get(args.request_gate))))
         return 0
-    signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
     root = ROOT.stat()
     # Shared lock name also used by existing project adapters.
     path = f"/tmp/mm-worker-{root.st_dev}-{root.st_ino}.lock"
@@ -304,6 +387,10 @@ def main():
             require(stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid()
                     and info.st_nlink == 1 and stat.S_IMODE(info.st_mode) == 0o600)
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            if args.checks:
+                result, code = loop["entry"](globals(),args,identity)
+                print(json.dumps(result))
+                return code
             result = execute(args, identity)
     except BlockingIOError:
         result = dict(status="blocked", reason="busy", exit=None)

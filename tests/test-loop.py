@@ -1,0 +1,436 @@
+"""Synthetic clients only. All fixtures live in disposable local repositories."""
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+import fcntl
+import time
+
+ROOT = Path(__file__).resolve().parents[1]
+SID = '11111111-1111-4111-8111-111111111111'
+FAKE = r'''
+import json,os,pathlib,re,sys,subprocess,time
+P=pathlib.Path
+mode=P('../mode').read_text()
+prompt=sys.argv[-1]
+contract=json.loads(prompt.split("TASK_LOOP ")[-1])
+assert "重读" in prompt
+d=contract["dispatch"]
+P("../dispatch").write_text(d)
+if mode=="wrong": sid=sid.replace("1","2")
+if mode=="wait": time.sleep(10)
+if mode=="fail": sys.exit(24)
+def send(**e): print(json.dumps(e),flush=True)
+codex=P(sys.argv[0]).name=="codex"
+meta=dict(model="wrong" if mode=="model" else "sample",effort="medium")
+if codex: send(type="thread.started",thread_id=sid,**meta)
+else: send(event="init",conversation_id=sid,init=meta)
+if mode=="event-error":
+    if codex: send(type="turn.failed")
+    else: send(event="result",result=dict(status="FAILED",conversation_id=sid))
+    sys.exit()
+if mode=="malformed":
+    if codex: send(type="item.completed",item=None)
+    else: send(event="result",result=None)
+    sys.exit()
+if mode=="mismatch":
+    if codex: send(type="turn.completed",model="wrong")
+    else: send(event="result",result=dict(status="SUCCESS",conversation_id=sid,model="wrong"))
+    sys.exit()
+if mode=="blocked":
+    answer=dict(status="needs_host_check",blocked_gate="external",reason="permission",dispatch=d)
+else:
+    runs=[]
+    if mode=="approved":
+        cmd=[sys.executable,"-I","-B","../adapter.py","host","external","--dispatch",d]
+        assert "python3 -I -B scripts/adapter.py host external --dispatch "+d in prompt
+        runs.append(json.loads(subprocess.check_output(cmd))["run"])
+        with P("../runs").open("a") as seen: print(runs[-1],file=seen)
+    elif mode=="old":
+        runs.append(P("../old").read_text())
+    elif mode!="host":
+        cmd=[sys.executable,"-I","-B",contract["checker"],"run","unit","--dispatch",d]
+        row=json.loads(subprocess.check_output(cmd))
+        runs.append(row["run"])
+        P("../old").write_text(row["run"])
+        with P("../runs").open("a") as seen: print(row["run"],file=seen)
+        if mode=="tamper": P(row["log"]).write_text("forged\nTASK_CHECK count=2 skip=0\n")
+        if mode=="lost": P(row["log"]).rename(P(row["log"]+".held"))
+        if mode=="stale": P("edited").touch()
+        if mode=="task": P("brief.md").write_text("new")
+    answer=dict(status="done",dispatch=d,runs=runs,issues={"R1":{"outcome":"verified","check":contract["checks"][0]}})
+    if mode in ("fixed","disputed","proof","bad-proof"):
+        answer["issues"]["R1"]["outcome"]="disputed" if mode=="disputed" else "fixed"
+        if mode in ("proof","bad-proof"):
+            path=P("/tmp/task-worker-"+d+".proof")
+            with path.open("w") as out:
+                os.chmod(path,0o600)
+                print(json.dumps(dict(dispatch=d if mode=="proof" else "a"*32,coverage="private marker",
+                          issues={"R1":{"case":"test_example","red":"failing command and assertion",
+                                          "green":"passing command","regression":"unit run"}})),file=out)
+            answer["proof"]=str(path)
+    elif mode!="no-coverage":
+        P(contract["proof"]).write_text(json.dumps(dict(dispatch=d,coverage="synthetic coverage",
+          issues={key:dict(basis="unit test") for key in contract["issues"]})))
+    if mode=="missing": answer["runs"]=[]
+    if not contract["issues"]: answer["issues"]={}
+    if mode=="omit": answer["issues"]={}
+    if mode=="round": answer["dispatch"]="a"*32
+reply="secret" if mode=="format" else json.dumps(answer)
+if codex:
+    send(type="item.completed",item=dict(type="agent_message",text=reply))
+    send(type="turn.completed",usage=dict(input_tokens=10,cached_input_tokens=14 if mode=="bad-usage" else 4,output_tokens=6,reasoning_output_tokens=9 if mode=="bad-usage" else 2))
+else:
+    send(event="result",result=dict(status="SUCCESS",conversation_id=sid,response=reply))
+'''
+
+
+class CleanupSafety(unittest.TestCase):
+    def test_cleanup_never_follows_foreign_or_swapped_log(self):
+        from unittest.mock import patch
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp)
+            fixture=Loop()
+            fixture.base=fixture.root=root
+            fixture.check=ROOT/"skills/task-check/scripts/task-check.py"
+            fixture.env={}
+            fixture.runs=set()
+            foreign=root/f"task-check-other-1-{root.stat().st_ino}-aaaaaaaaaaaaaaaa.json"
+            forged=root/f"task-check-test-1-{root.stat().st_ino}-bbbbbbbbbbbbbbbb.json"
+            sentinel=root/"sentinel"
+            sentinel.write_text("unrelated")
+            for f in (foreign,forged):
+                f.write_text(json.dumps(dict(log=str(sentinel))))
+            # Exercise the old cleanup solely against private fixtures.
+            with patch.object(Path,"glob",return_value=[foreign,forged]):
+                fixture.cleanup()
+            self.assertTrue(sentinel.exists())
+            self.assertTrue(foreign.exists())
+            self.assertTrue(forged.exists())
+
+
+class Loop(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.base = Path(tmp.name).resolve()
+        self.root = self.base/"repo"
+        subprocess.run(["git", "init", "-q", self.root], check=True)
+        self.skills = self.base/"skills"
+        subprocess.run(["bash", ROOT/"scripts/install-skills.sh", "--mode", "copy",
+                        "--target", self.skills, "--skill", "task-implement", "--skill", "task-check"],
+                       check=True, capture_output=True)
+        self.worker = self.skills/"task-implement/scripts/task-worker.py"
+        self.check = self.skills/"task-check/scripts/task-check.py"
+        (self.root/".agents").mkdir()
+        (self.root/"brief.md").write_text("R1")
+        self.cfg = self.root/".agents/task-check.json"
+        self.item = dict(kind="test", gate="unit", argv=["python3", "-I", "-B", "probe.py"], timeout=10)
+        self.cfg.write_text(json.dumps(dict(checks=dict(unit=self.item,external=dict(kind="external",gate="integration")))))
+        self.tool = self.root/"probe.py"
+        self.tool.write_text("print('TASK_CHECK count=2 skip=0')")
+        self.adapter = self.base/"adapter.py"
+        self.adapter.write_text(f"""import runpy,sys
+w=runpy.run_path({str(self.worker)!r})
+if 'HOST_COMMANDS' in w:
+    w['HOST_COMMANDS']['integration']='python3 -I -B scripts/adapter.py host external --dispatch'
+w['HOST_GATES']['integration']={dict(self.item,gate='integration')!r}
+w['HOST_GATES']['build']={dict(self.item,gate='build')!r}
+w['REQUEST_GATES']['integration']='python3 -I -B adapter.py host external'
+raise SystemExit(w['main']())
+""")
+        for name in ("codex", "agy"):
+            tool = self.base/name
+            tool.write_text(f"#!{sys.executable}\nsid={SID!r}\n"+FAKE)
+            tool.chmod(0o700)
+        self.env = dict(PATH=str(self.base)+":"+os.environ["PATH"], HOME=str(self.base))
+        stat = self.root.stat()
+        self.addCleanup(Path(f"/tmp/mm-worker-{stat.st_dev}-{stat.st_ino}.lock").unlink, missing_ok=True)
+        self.runs=set()
+        self.addCleanup(self.cleanup)
+
+    def cleanup(self):
+        ledger=self.base/"runs"
+        if ledger.exists():
+            self.runs.update(ledger.read_text().splitlines())
+        for rid in self.runs:
+            # The runner verifies project, ownership, prefix and log inode before removal.
+            subprocess.run([sys.executable,"-I","-B",self.check,"clean",rid],cwd=self.root,
+                           env=self.env,capture_output=True,check=True)
+        for d in getattr(self, "dispatches", set()):
+            subprocess.run([sys.executable,"-I","-B", self.adapter,"clean",d],cwd=self.root,capture_output=True)
+
+    def call(self, *args, code=0, script=None):
+        p = subprocess.run([sys.executable,"-I","-B",script or self.adapter,*args],cwd=self.root,
+                           env=self.env,capture_output=True,text=True,timeout=15)
+        self.assertNotIn("secret",p.stdout+p.stderr)
+        data=json.loads(p.stdout)
+        if data.get("run") and args[0] in ("run","host"):
+            self.runs.add(data["run"])
+        if data.get("dispatch"):
+            self.dispatches=getattr(self,"dispatches",set())|{data["dispatch"]}
+        self.assertEqual(p.returncode,code,p.stdout+p.stderr)
+        return data
+
+    def invoke(self, mode="ok", *extra, client="codex", checks="unit", code=0, action="--run", issues="R1"):
+        (self.base/"mode").write_text(mode)
+        return self.call(client,"--model","sample","--effort","medium","--task","brief.md",
+                         "--checks",checks,"--issues",issues,action,*extra,code=code)
+
+    def test_host_requires_live_uncancelled_dispatch(self):
+        marker=self.base/"launched"
+        self.tool.write_text("from pathlib import Path\nPath('../launched').touch()\nprint('TASK_CHECK count=2 skip=0')")
+        for cancelled in (False,True):
+            with self.subTest(cancelled=cancelled):
+                a=self.invoke("blocked",checks="external",code=2)
+                path=Path(a["record"])
+                data=json.loads(path.read_text())
+                data.update(status="running",request_gate="integration")
+                path.write_text(json.dumps(data))
+                with Path(str(path)+".lock").open("r+b") as lock:
+                    if cancelled:
+                        fcntl.flock(lock,fcntl.LOCK_EX)
+                        lock.write(b"cancel")
+                        lock.flush()
+                    p=subprocess.run([sys.executable,"-I","-B",self.adapter,"host","external","--dispatch",a["dispatch"]],
+                                     cwd=self.root,env=self.env,capture_output=True)
+                    if b"run=" in p.stderr:
+                        self.runs.add(p.stderr.decode().strip().split("=")[1])
+                    launched=marker.exists()
+                    marker.unlink(missing_ok=True)
+                    self.assertFalse(launched)
+                    self.assertEqual(p.returncode,2)
+
+    def test_host_term(self):
+        self.tool.write_text("""import os,signal,sys,time
+from pathlib import Path
+def stop(*args):
+    Path("../stopped").touch()
+    sys.exit(143)
+signal.signal(signal.SIGTERM,stop)
+Path("../ready").write_text(os.environ["TASK_CHECK_SCRATCH"])
+time.sleep(3)
+Path("../expired").touch()
+""")
+        a=self.invoke("blocked",checks="external",code=2)
+        cmd=[sys.executable,"-I","-B",self.adapter,"host","external","--dispatch",a["dispatch"]]
+        with subprocess.Popen(cmd,cwd=self.root,env=self.env,stdout=subprocess.PIPE,stderr=subprocess.PIPE) as proc:
+            rid=proc.stderr.readline().decode().strip().split("=")[1]
+            ready=self.base/"ready"
+            for _ in range(100):
+                if ready.exists(): break
+                time.sleep(.03)
+            scratch=Path(ready.read_text())
+            proc.terminate()
+            proc.wait(timeout=8)
+            state=self.call("status",rid,script=self.check,code=1 if proc.returncode==1 else 0)
+            self.runs.add(rid)
+            self.assertTrue((self.base/"stopped").exists())
+            self.assertFalse(scratch.exists())
+            self.assertEqual(state["reason"],"interrupted")
+            self.assertEqual(state["status"],"failed")
+
+    def test_event_reasons(self):
+        for client in ("codex","gemini"):
+            for mode,reason in (("event-error","client"),("malformed","format"),("mismatch","client-identity")):
+                with self.subTest(client=client,mode=mode):
+                    self.assertEqual(self.invoke(mode,client=client,code=1)["reason"],reason)
+
+    def test_initial_coverage(self):
+        self.assertEqual(self.invoke("no-coverage",issues="",code=1)["reason"],"issue-proof")
+        a=self.invoke(issues="")
+        self.assertEqual(a["proof"],a["record"]+".proof")
+
+    def test_issue_proof(self):
+        for mode in ("fixed","disputed","bad-proof"):
+            with self.subTest(mode=mode):
+                self.assertEqual(self.invoke(mode,code=1)["reason"],"issue-proof")
+        result=self.invoke("proof")
+        self.assertNotIn("private marker",json.dumps(result))
+        path=Path(result["proof"])
+        self.assertEqual(path,Path(result["record"]+".proof"))
+        self.call("result",result["dispatch"])
+        path.write_text("edited")
+        self.call("result",result["dispatch"],code=2)
+
+    def test_candidate_runs(self):
+        self.tool.write_text("print('TASK_CHECK count=1 skip=1')")
+        result=self.invoke(code=1)
+        self.assertEqual(result["reason"],"review-skip")
+        self.assertNotIn("runs",result)
+        run=result["candidates"][0]
+        self.assertEqual(self.call("rebuild",result["dispatch"],run,"--review-skip",run)["status"],"done")
+
+    def test_bad_client_subsets(self):
+        a=self.invoke("bad-usage")
+        usage=self.call("usage",a["dispatch"])
+        self.assertIsNone(usage["cached_input_tokens"])
+        self.assertIsNone(usage["reasoning_output_tokens"])
+        self.assertEqual(usage["tokens"],16)
+
+    def test_bad_usage_subsets(self):
+        with tempfile.NamedTemporaryFile(prefix="task-usage-",suffix=".jsonl",dir="/tmp",delete=False) as stream:
+            self.addCleanup(Path(stream.name).unlink)
+            data=dict(story="brief.md",role="reviewer",round=2,event="token_usage_record",id="e1",
+                      input_tokens=5,cached_input_tokens=6,output_tokens=4,reasoning_output_tokens=5)
+            stream.write(json.dumps(data).encode())
+        self.call("usage","--metrics",stream.name,code=2)
+
+    def test_directions_resume_and_usage(self):
+        for client in ("codex","gemini"):
+            a=self.invoke(client=client)
+            self.assertEqual(a["status"],"done")
+            b=self.invoke("ok","--resume",SID,"--record",a["record"],client=client)
+            self.assertNotEqual(a["dispatch"],b["dispatch"])
+            self.assertEqual(b["session"],SID)
+            self.invoke("wrong","--resume",SID,"--record",a["record"],client=client,code=1)
+            data=self.call("usage",a["dispatch"],a["dispatch"],b["dispatch"])
+            self.assertEqual(data["dispatches"],2)
+            self.assertEqual(data["tokens"],32 if client=="codex" else None)
+            self.assertEqual(data["gates"],2)
+
+    def test_rejections(self):
+        prior=self.invoke()
+        for mode,reason in [("old","wrong-dispatch"),("round","wrong-dispatch"),("task","task-changed"),
+                            ("omit","issues"),("missing","missing-gates"),("tamper","invalid-evidence"),
+                            ("lost","invalid-evidence"),("stale","stale"),("model","client-identity"),
+                            ("fail","client"),("format","format")]:
+            with self.subTest(mode=mode):
+                result=self.invoke(mode,code=1)
+                if mode=="lost":
+                    rid=(self.base/"old").read_text()
+                    path=Path("/tmp/task-check."+rid)
+                    Path(str(path)+".held").rename(path)
+                self.assertEqual(result["reason"],reason)
+        self.call("usage",str(self.cfg),code=2)
+        self.call("rebuild",prior["dispatch"],code=2)
+
+    def test_rebuild_skip(self):
+        a=self.invoke("missing",code=1)
+        run=a["candidates"][0]
+        self.assertEqual(self.call("rebuild",a["dispatch"],run)["status"],"done")
+        self.tool.write_text("print('TASK_CHECK count=1 skip=1')")
+        a=self.invoke(code=1)
+        self.assertEqual(a["reason"],"review-skip")
+        run=a["candidates"][0]
+        self.assertEqual(self.call("rebuild",a["dispatch"],run,"--review-skip",run)["status"],"done")
+
+    def test_background(self):
+        a=self.invoke("wait",action="--start")
+        d=a["dispatch"]
+        self.assertEqual(self.call("status",d)["status"],"running")
+        self.call("clean",d,code=2)
+        self.call("cancel",d)
+        self.assertEqual(self.call("wait",d,code=1)["reason"],"cancelled")
+        self.call("clean",d)
+        self.call("status",d,code=2)
+        b=self.invoke(action="--start")
+        self.assertEqual(self.call("wait",b["dispatch"])["status"],"done")
+        self.assertEqual(self.call("result",b["dispatch"])["status"],"done")
+
+    def test_fixed_approval(self):
+        for client in ("codex","gemini"):
+            a=self.invoke("approved","--request-gate","integration",checks="external",client=client)
+            self.assertEqual(a["request_gate"],"integration")
+            b=self.invoke("blocked","--resume",SID,"--record",a["record"],checks="external",client=client,code=2)
+            self.assertIsNone(b["request_gate"])
+            self.invoke("wait","--timeout","1",client=client,code=1)
+
+    def test_host(self):
+        a=self.invoke("blocked",checks="external",code=2)
+        self.assertEqual(a["status"],"needs_host_check")
+        d=a["dispatch"]
+        self.call("run","external","--dispatch",d,script=self.check,code=2)
+        self.call("host","unit","--dispatch",d,code=2)
+        row=self.call("host","external","--dispatch",d)
+        b=self.invoke("host","--host-run",row["run"],"--resume",SID,"--record",a["record"],checks="external")
+        self.assertEqual(b["status"],"done")
+
+    def test_multiple_host_and_failure(self):
+        cfg=json.loads(self.cfg.read_text())
+        cfg["checks"]["second"]=dict(kind="external",gate="build")
+        self.cfg.write_text(json.dumps(cfg))
+        self.tool.write_text("raise SystemExit(4)")
+        a=self.invoke("blocked",checks="external,second",code=2)
+        bad=self.call("host","external","--dispatch",a["dispatch"],code=1)
+        b=self.invoke("blocked","--host-run",bad["run"],"--resume",SID,"--record",a["record"],
+                      checks="external,second",code=2)
+        self.assertEqual(b["status"],"needs_host_check")
+        self.tool.write_text("print('TASK_CHECK count=2 skip=0')")
+        c=self.invoke("blocked",checks="external,second",code=2)
+        runs=[self.call("host",key,"--dispatch",c["dispatch"])["run"] for key in ("external","second")]
+        d=self.invoke("host","--resume",SID,"--record",c["record"],"--host-run",runs[0],
+                      "--host-run",runs[1],checks="external,second")
+        self.assertEqual(d["runs"],runs)
+        self.call("host","second","--dispatch",c["dispatch"],code=2)
+
+    def test_format_rebuild_and_unstarted_dispatch(self):
+        self.call("run","unit","--dispatch","a"*32,script=self.check,code=2)
+        a=self.invoke("format",issues="",code=1)
+        self.call("rebuild",a["dispatch"],a["candidates"][0])
+        a=self.invoke("format",code=1)
+        self.call("rebuild",a["dispatch"],a["candidates"][0],code=2)
+
+    def test_explicit_metrics(self):
+        a=self.invoke()
+        stream=tempfile.NamedTemporaryFile(prefix="task-usage-",suffix=".jsonl",dir="/tmp",delete=False)
+        path=Path(stream.name)
+        self.addCleanup(path.unlink)
+        data=dict(story="brief.md",role="reviewer",round=2,event="token_usage_record",id="e1",
+                  input_tokens=6,cached_input_tokens=3,output_tokens=4,reasoning_output_tokens=1,
+                  calls=1,wait_ms=200)
+        with stream:
+            stream.write(((json.dumps(data)+"\n")*2+json.dumps(dict(data,id="e2",role="coordinator"))+"\n").encode())
+        result=self.call("usage",a["dispatch"],"--metrics",str(path))
+        self.assertEqual(result["tokens"],36)
+        self.assertEqual(len(result["rounds"]),3)
+        self.assertEqual(result["dispatches"],1)
+        self.call("usage",a["dispatch"],"--metrics",str(self.cfg),code=2)
+
+    def test_usage_per_role_and_round(self):
+        with tempfile.NamedTemporaryFile(prefix="task-usage-",suffix=".jsonl",dir="/tmp",delete=False) as stream:
+            path=Path(stream.name)
+            self.addCleanup(path.unlink)
+            data=dict(story="brief.md",role="reviewer",round=2,event="token_usage_record",id="e1",
+                      input_tokens=5,cached_input_tokens=2,output_tokens=4,reasoning_output_tokens=1,
+                      calls=1,wait_ms=200,gates=2)
+            for row in (data,dict(data,id="e2"),dict(data,id="e3",round=3,wait_ms=None),
+                        dict(data,id="e4",role="coordinator",input_tokens=None)):
+                stream.write((json.dumps(row)+"\n").encode())
+        result=self.call("usage","--metrics",str(path))
+        self.assertEqual(result["gates"],8)
+        self.assertIsNone(result["tokens"])
+        self.assertEqual(result["roles"]["reviewer"]["tokens"],27)
+        self.assertIsNone(result["roles"]["reviewer"]["wait_ms"])
+        self.assertEqual(result["by_round"]["reviewer"]["2"]["tokens"],18)
+        self.assertEqual(result["by_round"]["reviewer"]["2"]["calls"],2)
+        self.assertIsNone(result["roles"]["coordinator"]["tokens"])
+        self.assertEqual(result["dispatches"],0)
+
+    def test_suggestions(self):
+        cfg=json.loads(self.cfg.read_text())
+        cfg["impact"]={"probe.py":["unit"]}
+        self.cfg.write_text(json.dumps(cfg))
+        self.assertEqual(self.call("suggest","probe.py",script=self.check)["checks"],["unit"])
+        self.assertEqual(set(self.call("suggest","unknown",script=self.check)["checks"]),{"unit","external"})
+
+    def test_reuse_requires_declared_inputs(self):
+        self.call("run","unit",script=self.check)
+        row=self.call("run","unit",script=self.check)
+        self.call("run","unit","--reuse",row["run"],script=self.check,code=2)
+        (self.root/".gitignore").write_text("version\n")
+        v=self.root/"version"
+        v.write_text("1")
+        self.item["reuse_inputs"]=["version"]
+        self.cfg.write_text(json.dumps(dict(checks=dict(unit=self.item))))
+        a=self.call("run","unit",script=self.check)
+        b=self.call("run","unit","--reuse",a["run"],script=self.check)
+        self.assertEqual(b["reused_from"],a["run"])
+        v.write_text("2")
+        self.call("run","unit","--reuse",a["run"],script=self.check,code=2)
+
+if __name__=="__main__":
+    unittest.main()

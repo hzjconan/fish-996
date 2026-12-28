@@ -36,3 +36,87 @@ Codex 默认使用 exec、--sandbox workspace-write 和 --ignore-user-config，G
 将脱敏增量与返工要求写入同一执行单或简报。从上次回报明确取得 session 与 record。先移除旧的 `--request-gate` 及其值和 `--run`，用基础命令加 `--resume "$session" --record "$record"` 预览续接。仅重新核对本轮授权范围后才可按需显式加回门禁请求并重新预览。核准预览后再加 `--run`。两端均校验私有记录的仓根、任务路径、客户端、模型、等级和会话 UUID，并核对实际返回的会话 ID。任务路径绑定同一交付，不得换内容另作新 Story。
 
 每轮启动新 CLI 进程。Codex 用 `resume`，Gemini 用 `--conversation` 续接原会话。历史由客户端或服务端保留，长上下文可能压缩，关键约束始终留在简报。记录丢失、会话失效或身份冲突先停报，禁止挑最近会话、静默重开或换人。复审和追溯后仅清理本次核实过的具体记录与日志，保留共享锁文件。
+
+## 推荐使用带派发编号的新版协议
+
+须将两个技能完整并排安装，审阅项目清单、工具、适配器与授权。复制或同时软链均可。老前台入口不带 `--checks`，仍按前述方式使用，旧记录不能接入新版。新版要求两端实际事件能证明型号和等级（含上述可推导等级），否则停报。真实客户端能力需另行验证。
+
+```bash
+w=.agents/skills/task-implement/scripts/task-worker.py
+# 选择其中一项，型号已由负责人指定。这里假定清单有 unit、diff。
+args=(gemini --model "${GEMINI_WORKER_MODEL:?}" --effort high --task brief.md --checks unit,diff --issues R1,R2)
+# 或 args=(codex --model "${CODEX_WORKER_MODEL:?}" --effort medium --task brief.md --checks unit,diff --issues R1,R2)
+python3 -I -B "$w" "${args[@]}"
+python3 -I -B "$w" "${args[@]}" --start
+# d 用实际启动回报的 dispatch，预览不保留记录。
+python3 -I -B "$w" status "$d"
+python3 -I -B "$w" wait "$d"
+python3 -I -B "$w" result "$d"
+# 需要取消时执行 python3 -I -B "$w" cancel "$d" 后 wait
+# 同一任务续修，重新列全门禁与当轮问题，先预览再 --run 或 --start
+python3 -I -B "$w" "${args[@]}" --resume "$session" --record "$record"
+```
+
+原生实施沿同一执行单、同一实施员、门禁和复审规则。原生宿主没有派发器时用普通 task-check 及下述人工核验，勿编造 dispatch。跨端 `--run` 同步，`--start` 由单次子进程持锁，不起服务。wait 阻塞在本次私有锁，是否能自动唤醒取决于宿主是否支持后台命令完成通知。无此能力直接前台 wait，不循环查 status。cancel 只写对应锁，由持锁进程检查并清理本轮客户端进程组，不向保存的 PID 发信号。取消或超时先向客户端进程组发 TERM，等待主进程退出最多 30 秒，再强杀同组残留。宿主单独执行的 host、已脱组门禁不一定随客户端退出。宿主强杀、父进程提前退出或进程脱组时须人工核实残留。异常失锁时可通过 status 标记 interrupted。status 只给状态，wait/result 再验当前证据。结束后逐项 task-check clean，再按从新到旧顺序 `python3 -I -B "$w" clean "$d"`，保留尚需续接或复核的父轮记录。
+
+实施员每轮重读执行单、裁决与原文，调用 `python3 -I -B "$checker" run unit --dispatch "$d"` 等固定入口。在私有日志或获准的单独文档中按验收 ID 对照生产路径、实跑用例和命令、证据与缺口，禁止修改运行中的执行单。末答只交当轮编号、run 列表和逐项结论，如 `{"status":"done","dispatch":"…","runs":["…","…"],"issues":{"R1":{"outcome":"fixed","check":"unit"},"R2":{"outcome":"verified","check":"diff"}}}`。异议用 disputed，需附有可核实的独立依据，留主会话裁决。无代码变更也须交本轮验证。done 仅表示自动核验通过。主会话仍核对真实收集、跳过和异议，独立审查不得省略。
+
+错误码用 wrong-dispatch、task-changed、config-changed、issues、invalid-evidence、stale、failed-gate、missing-gates、review-skip、client-identity、format、client、timeout 等区分。已核实客户端身份和事项、只是漏交运行编号，或无事项且末答 JSON 损坏时，可用 `python3 -I -B "$w" rebuild "$d" "$unit_run" "$diff_run"` 重整同一快照、同轮已有记录，不重开 CLI。发现跳过，人工逐项核实原因和定稿豁免后才可在末尾加 `--review-skip "$unit_run"`（列全有跳过的编号）。不重用缺证、漏项、失败或过期结果。缺少原始编号时须由原实施员复测。
+
+### 两条受限验证路径
+
+仅信任项目静态适配器。例中外部 ID 和 gate 均为 integration，检查程序能输出有效计数。适配器与命令须经独立审查，以下为项目 `scripts/worker.py` 示例。
+
+```python
+import runpy
+worker = runpy.run_path(".agents/skills/task-implement/scripts/task-worker.py")
+worker["HOST_GATES"]["integration"] = dict(kind="test", gate="integration", timeout=180,
+                                         argv=["python3", "-I", "-B", "scripts/integration.py"])
+worker["REQUEST_GATES"]["integration"] = "python3 -I -B scripts/integration.py"
+worker["HOST_COMMANDS"]["integration"] = "python3 -I -B scripts/worker.py host integration --dispatch"
+raise SystemExit(worker["main"]())
+```
+
+```bash
+w=scripts/worker.py
+args=(codex --model "${CODEX_WORKER_MODEL:?}" --effort medium --task brief.md --checks unit,integration)
+# 宿主路径。按上述预览和批准流程运行。收到 needs_host_check 后，宿主逐项复核并获授权再执行。
+python3 -I -B "$w" "${args[@]}" --run
+python3 -I -B "$w" host integration --dispatch "$d"
+# 明确传回 host 输出的 run（失败同样可传回原实施员诊断），多个外部项重复 --host-run。
+python3 -I -B "$w" "${args[@]}" --resume "$session" --record "$record" --host-run "$run" --run
+# 客户端路径。另获授权，单轮只请求一项。预览与执行的唯一派发编号不同。
+python3 -I -B "$w" "${args[@]}" --request-gate integration
+python3 -I -B "$w" "${args[@]}" --request-gate integration --run
+```
+
+客户端只直接申请本轮列出的完整 host 命令。审批由客户端提供，脚本不提权、不自动审批。一次派发每个外部 ID 仅执行一次，失败或拒绝后续接原会话重新申请。宿主路径仅在 needs_host_check 后接受本轮清单内的外部项，逐条显式授权执行；返回实际失败与受限阻塞分开。重新改动源码须重新跑完整门禁。跨用户、环境不同、父记录已清理或无法证明身份时不放行。
+
+### 可选用量核查
+
+`python3 -I -B "$w" usage "$d1" "$d2" --metrics /tmp/task-usage-XXXXXXXX.jsonl` 只读显式选定的同 Story 派发与可选导出。二者可单用。导出由宿主提供，限当前用户独占 0600 常规文件、256 KiB、最多 256 个不同事件。只用逐次增量，杜绝累计快照、同一调用多编号及原始对话。例行格式如下。
+
+```json
+{"event":"token_usage_record","id":"review2","story":"brief.md","role":"reviewer","round":2,"input_tokens":12,"cached_input_tokens":3,"output_tokens":7,"reasoning_output_tokens":2,"calls":1,"wait_ms":400,"gates":1}
+```
+
+角色 coordinator、reviewer、implementer。选择派发记录后禁止重复导入实施员。按派发编号、事件 id 分别去重，后者冲突拒绝。tokens 只加输入输出，缓存及推理是子集。等待时长由宿主显式提供，elapsed_ms 是客户端整轮墙钟时间。调度记录没有调用数、等待或轮询实测时留空，不拿派发次数折算调用。dispatches 和 blocked 仅统计选中派发及其中受阻的次数。gates 加总选中派发通过组装的门禁和显式导入的各次门禁数。roles 按角色、by_round 按角色及轮次小计，派发从 1 开始按续接链递增，导入按 round 分组。同组任一条指标缺数则该组对应小计未知。未知值用 null，不推算成本或节省。
+
+### 新版覆盖表和返工证据
+
+每次启动由调度器在仓外创建私有文件。实施员按 TASK_LOOP.proof 指定的路径原地写入以下 JSON，保留 inode、0600 和唯一硬链接，UTF-8 最多 64 KiB。初次交付也须填写 coverage。无问题编号时 issues 用空对象。内容限定为脱敏后的命令、结果和可核实依据。
+
+```json
+{
+  "dispatch":"本轮编号",
+  "coverage":"A1 | 生产入口及结果 | 实跑测试和命令 | 计数、跳过、退出码、run | 缺口",
+  "issues":{
+    "R1":{"case":"用例名","red":"修前命令、失败断言及退出码","green":"修后同用例命令和结果","regression":"回归命令及证据"},
+    "R2":{"basis":"核实或异议的文件、行号、规范或实测依据"}
+  }
+}
+```
+
+R1 演示 fixed，R2 演示 verified 或 disputed。末答 issues 仍逐项给 outcome 和 check。程序验证编号和必填字段，回报 proof 路径，保留证据摘要并在 result、wait、rebuild 复核，缺失或被替换时报 issue-proof。主会话须亲读文件，核对修复前后是否同一用例、证据是否真实，留异议给独立审查员复核。遇到 review-skip 或漏填编号，candidates 仅提供当前可核验的运行编号，不代表验收通过。可用 task-check result 核实；重整时不重复提交已用 --host-run 交回的成功编号。运行索引仅保留每个普通门禁最近一次成功编号。记录清理会同时清除本轮覆盖表和候选索引，先完成追溯。
+
+客户端事件报错为 client，事件结构无效为 format，身份矛盾为 client-identity。客户端审批路径须仍有持锁且未取消的派发。独立宿主路径限已交接的 needs_host_check，宿主入口收到 TERM 会等待门禁清理并将记录标为 interrupted。用量中不可能的子集（缓存大于输入、推理大于输出）在客户端记录里标未知，导入时拒绝。

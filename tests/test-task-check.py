@@ -120,6 +120,22 @@ class Runner(unittest.TestCase):
         self.save()
         self.assertEqual(self.call("run", "unit", code=1)["reason"], "missing-tool")
 
+    def test_timeout_offers_cleanup(self):
+        self.entry["timeout"]=1
+        self.save()
+        marker=self.base/"cleaned"
+        self.tool.write_text(f"""import signal,time,sys
+from pathlib import Path
+def stop(*args):
+    Path({str(marker)!r}).touch()
+    sys.exit(143)
+signal.signal(signal.SIGTERM,stop)
+time.sleep(20)
+""")
+        row=self.call("run","unit",code=1)
+        self.assertTrue(row["timeout"])
+        self.assertTrue(marker.exists())
+
     def test_timeout_and_busy(self):
         self.entry["timeout"] = 2
         self.save()

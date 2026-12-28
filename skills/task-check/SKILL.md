@@ -19,3 +19,5 @@ python3 -I -B "$check" clean "$rid"
 ```
 
 `list` 只读列出 ID、门禁名、类型与秒数。人工核对配置中的 argv、脚本、依赖和工具路径后才可显式 run 单个 ID。同步等待完成，stdout 只给 JSON。退出 0 表示操作成功，status 可返回 running，此时 result 仍退出 1。失败、超时或过期退出 1，缺配置、错误、忙、无权限或需外部执行退出 2。仅当前源码的 passed 可导出 evidence。详见[配置、回传与边界](./references/contract.md)。
+
+新版跨端按派发中的固定清单执行 `run ID --dispatch DISPATCH`，仅交回运行编号。原生继续用普通 run 和 result。受限项始终独立授权，详见[派发、影响建议和复用](references/contract.md#派发影响建议和复用)。

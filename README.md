@@ -203,3 +203,7 @@ npx skills add hzjconan/fish-996 --skill brainstorm
 ## 可选的项目验证
 
 从本仓运行 `bash scripts/install-skills.sh --target /path/to/repo/.agents/skills --skill task-check --mode copy`。也支持 symlink。在目标 Git 仓根审核并配置 [固定 ID 和计数](./skills/task-check/references/contract.md)，再运行 `python3 -I -B .agents/skills/task-check/scripts/task-check.py list`。按 [运行示例](./skills/task-check/SKILL.md) 获取私有证据。没有安装或没有清单时沿用项目原入口。无需全局安装、额外规则文件或更改既有分工。
+
+### 实施、验证与返工
+
+原生实施由原实施员自检并交回覆盖表。跨端可并排安装 task-implement 和 task-check，按[新版派发示例](skills/task-implement/references/external-worker.md#推荐使用带派发编号的新版协议)使用 `--checks`、前台或后台运行、按编号等待和核验、同会话续修及可选用量统计。受限验证由授权宿主或客户端单次审批完成。无配套清单时保留旧流程。两端自动测试只使用离线替身。
