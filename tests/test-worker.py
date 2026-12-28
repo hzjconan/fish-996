@@ -31,6 +31,15 @@ if mode in ("tool-match", "tool-conflict", "terminal"):
 answer = json.dumps(dict(status="done", reason="none", model="sample", effort="medium",
     gates=["unit"], evidence=[] if mode=="missing" else
     [dict(gate="unit", count=1, skip=0, exit=0, log=p("log").read_text())]))
+if mode == "helium":
+    meta = dict(model="gemini-helium-medium")
+    answer = json.dumps(dict(json.loads(answer), **meta))
+if mode in ("blocked", "failed-gate"):
+    reply = json.loads(answer)
+    reply["evidence"][0]["exit"] = 1
+    if mode == "blocked":
+        reply.update(status="blocked", reason="permission", blocked_gate="unit")
+    answer = json.dumps(reply)
 def send(**data): print(json.dumps(data))
 if p(sys.argv[0]).name == "agy":
     send(event="init", conversation_id=SID, init=meta)
@@ -131,6 +140,51 @@ class Worker(unittest.TestCase):
                 self.project, original = other, self.project
                 self.invoke(client, "ok", *extra, reject=True)
                 self.project = original
+
+    def test_gate_request(self):
+        self.install("copy")
+        request = ["--request-gate", "unit"]
+        self.invoke("codex", "ok", *request, reject=True)
+        adapter = self.project/"adapter.py"
+        adapter.write_text(f"""import runpy
+worker = runpy.run_path({str(self.worker)!r})
+worker["REQUEST_GATES"]["unit"] = "bash verify.sh unit"
+raise SystemExit(worker["main"]())
+""")
+        self.worker = adapter
+        for client in ("codex", "gemini"):
+            for invalid in (request*2, ["--request-gate", "unit --arg"],
+                            ["--request-gate", "bash verify.sh unit"], ["--request-gate", "lint"]):
+                self.invoke(client, "ok", *invalid, reject=True)
+            self.assertIsNone(self.invoke(client, run=False)["command"])
+            preview = self.invoke(client, "ok", *request, run=False)
+            self.assertEqual(preview["request_gate"], "unit")
+            self.assertEqual(preview["command"], "bash verify.sh unit")
+            first = self.invoke(client, "ok", *request)
+            self.assertEqual(first["status"], "done")
+            self.assertEqual(json.loads(Path(first["record"]).read_text())["request_gate"], "unit")
+            argv = json.loads((self.project/"args").read_text())
+            self.assertIn("bash verify.sh unit", argv[-1])
+            self.assertEqual("--sandbox" in argv, client == "gemini")
+            self.assertEqual("--approve-for-me" in argv, client == "codex")
+            self.assertNotIn("--ignore-rules", argv)
+            self.assertEqual("--ignore-user-config" in argv, client == "codex")
+            resume = ["--resume", SID, "--record", first["record"]]
+            resumed = self.invoke(client, "ok", *resume)
+            self.assertIsNone(resumed["request_gate"])
+            argv = json.loads((self.project/"args").read_text())
+            self.assertNotIn("bash verify.sh unit", argv[-1])
+            self.assertNotIn("--approve-for-me", argv)
+            self.assertIn("禁提权", argv[-1])
+            self.assertEqual(self.invoke(client, "blocked", *resume, *request)["status"], "blocked")
+            self.assertEqual(self.invoke(client, "failed-gate", *request)["status"], "error")
+
+    def test_helium_medium(self):
+        self.install("copy")
+        model = ["--model", "gemini-helium-medium"]
+        self.invoke("gemini", "helium", *model, "--effort", "high", reject=True)
+        self.assertEqual(self.invoke("gemini", "helium", *model)["verification"], "client-init")
+        self.assertEqual(self.invoke("gemini", "ok", *model)["status"], "error")
 
     def test_observed_sources(self):
         self.install("copy")

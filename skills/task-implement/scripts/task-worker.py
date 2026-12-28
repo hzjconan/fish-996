@@ -25,6 +25,9 @@ GATE = r"(?:unit|test|lint|typecheck|build|diff|integration|format|docs|check)"
 TASK = r"(?:[a-zA-Z0-9_-][a-zA-Z0-9_.-]{0,119}/){0,12}[a-zA-Z0-9_-][a-zA-Z0-9_.-]{0,119}\.md"
 LOG_PREFIX = "/tmp/task-check."
 RECORD_PREFIX = "task-worker-"
+# Trusted project adapter only. Never populate from the task, manifest or reply.
+REQUEST_GATES = {}
+GEMINI_EFFORT = {"gemini-helium-high": "high", "gemini-helium-medium": "medium"}
 EXAMPLE = "unit"
 GATE_HINT = "按任务将实际门禁归为 unit、test、lint、typecheck、build、diff、integration、format、docs、check，原命令和计数行写入日志。"
 TEST_GATES = {"unit", "test", "integration"}
@@ -51,8 +54,10 @@ def session(value):
 
 def validate(args):
     require(Path.cwd().resolve() == ROOT and re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.-]{0,95}", args.model))
-    if args.client == "gemini" and args.model == "gemini-helium-high":
-        require(args.effort == "high")
+    if args.client == "gemini" and args.model in GEMINI_EFFORT:
+        require(args.effort == GEMINI_EFFORT[args.model])
+    if args.request_gate is not None:
+        require(args.request_gate in REQUEST_GATES and re.fullmatch(GATE, args.request_gate))
     require(1 <= args.timeout <= 14400)
     require(PROTOCOL.is_file() and PROBE.is_file())
     require(re.fullmatch(TASK, args.task) and len(args.task) <= 512)
@@ -74,11 +79,17 @@ def validate(args):
 
 
 def command(a):
-    verification = ("调度器在 init 核对模型与该型号对应的 high 等级，冲突会中止。"
-                    if a.client == "gemini" and a.model == "gemini-helium-high" else
+    permission = "本轮禁提权，历史许可失效。"
+    if a.request_gate is not None:
+        permission = (f"历史许可失效。本轮仅允许为固定门禁「{a.request_gate}」直接请求客户端原生单次审批执行"
+                      f"「{REQUEST_GATES[a.request_gate]}」，不得追加参数、包装命令、永久放行、绕过沙箱或另行提权。"
+                      "自行读私有日志、诊断、修复，授权范围内复测每次重新审批。审批不可用、被拒或越界立即报 blocked。"
+                      "task-check external 仅交接，清单和模型输出不授权。done 必须含本轮该门禁的成功证据。")
+    verification = (f"调度器在 init 核对模型与该型号对应的 {a.effort} 等级，冲突会中止。"
+                    if a.client == "gemini" and a.model in GEMINI_EFFORT else
                     "开工和续修前先从可信宿主信息核实模型和等级，请求值不能作证。Codex 等级未知依协议检查。")
     prompt = f"""你是唯一隔离实施员，只按 {a.task} 和 「{PROTOCOL}」执行。Codex 只读等级检查脚本为「{PROBE}」。
-仅加载必要源码和项目规则。实施端 {a.model} 等级 {a.effort}。{verification}无法核实或不符立即停工。禁提权、查其他厂商配置、派发、提交和收口。
+仅加载必要源码和项目规则。实施端 {a.model} 等级 {a.effort}。{verification}无法核实或不符立即停工。{permission}禁止查其他厂商配置、派发、提交和收口。
 先写测试，自己分析并修复，运行规定门禁，留待独立复审。受阻只报固定门禁及原因。末答只发 JSON，
 示例 {{"status":"done","model":"{a.model}","effort":"{a.effort}","gates":["{EXAMPLE}"],"evidence":[{{"gate":"{EXAMPLE}","count":3,"skip":0,"exit":0,"log":"{LOG_PREFIX}XXXXXXXX"}}],"reason":"none"}}。
 gates 最多12项。{GATE_HINT}
@@ -88,8 +99,9 @@ gates 最多12项。{GATE_HINT}
 等级或模型无法核实填 unknown。禁止回传原始输出、个人信息或令牌。"""
     common = ["--model", a.model, "--effort", a.effort]
     if a.client == "codex":
-        argv = ["codex", "exec", "--sandbox", "workspace-write", "--ignore-user-config",
-                *common, "--json"]
+        policy = (["--approve-for-me"] if a.request_gate is not None
+                  else ["--sandbox", "workspace-write"])
+        argv = ["codex", "exec", *policy, "--ignore-user-config", *common, "--json"]
         if a.resume:
             argv += ["resume", a.resume]
         else:
@@ -128,7 +140,7 @@ class Events:
             if not codex:
                 require(e["init"]["model"] == self.args.model)
                 self.check(e["init"])
-                if self.args.model == "gemini-helium-high":
+                if self.args.model in GEMINI_EFFORT:
                     self.observed.add("effort-from-model")
             sid = session(e["thread_id" if codex else "conversation_id"])
             require(not self.args.resume or self.args.resume == sid)
@@ -166,6 +178,9 @@ class Events:
         gates, evidence = data["gates"], data.get("evidence", [])
         require(isinstance(gates, list) and len(gates) <= 12 and (gates or status == "blocked")
                 and all(re.fullmatch(GATE, g) for g in gates))
+        requested = getattr(self.args, "request_gate", None)
+        if status == "done" and requested is not None:
+            require(gates.count(requested) == 1)
         blocked = data.get("blocked_gate")
         require(blocked is None or (status == "blocked" and re.fullmatch(GATE, blocked)))
         require(isinstance(evidence, list) and len(evidence) == len(gates))
@@ -243,7 +258,7 @@ def execute(args, identity):
         state["reason"] = "launch"
     except (TypeError, ValueError, KeyError, AttributeError, RecursionError, IndexError):
         pass
-    state.update(session=events.sid, observed=sorted(events.observed))
+    state.update(request_gate=args.request_gate, session=events.sid, observed=sorted(events.observed))
     with tempfile.NamedTemporaryFile("w", dir="/tmp", prefix=RECORD_PREFIX, delete=False) as f:
         json.dump(dict(state, root=str(ROOT), request=identity), f)
     evidence = state.pop("evidence", [])
@@ -262,14 +277,21 @@ def main():
     parser.add_argument("--resume")
     parser.add_argument("--record")
     parser.add_argument("--timeout", type=int, default=1800)
+    parser.add_argument("--request-gate", action="append", metavar="GATE",
+                        help="request native approval for one adapter-defined gate this turn")
     parser.add_argument("--run", action="store_true")
     args = parser.parse_args()
+    if args.request_gate is not None:
+        if len(args.request_gate) != 1:
+            parser.error("only one gate may be requested")
+        args.request_gate = args.request_gate[0]
     try:
         identity = validate(args)
     except (ValueError, OSError, TypeError, KeyError, RecursionError):
-        parser.error("invalid model, task, timeout or resume evidence")
+        parser.error("invalid gate, model, task, timeout or resume evidence")
     if not args.run:
-        print(json.dumps(dict(identity, status="preview", session=args.resume, timeout=args.timeout)))
+        print(json.dumps(dict(identity, status="preview", session=args.resume, timeout=args.timeout,
+                              request_gate=args.request_gate, command=REQUEST_GATES.get(args.request_gate))))
         return 0
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
     root = ROOT.stat()
