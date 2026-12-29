@@ -39,6 +39,8 @@ Target presets:
 
 Options:
   --list               List all installable skills in this repository
+  # Batch v1: co-install task-implement + task-review-loop in one target.
+  # Add task-check for manifests or external batches. Check capabilities from the project root.
   --target <dst>       Destination preset or directory path (optional when --with-rules is provided)
   --skill <name>       Install only the specified skill (repeatable; default: all)
   --mode symlink|copy  Install via symlink (default, auto-updates on git pull) or copy
@@ -91,10 +93,12 @@ print_managed_rules_block() {
 - 主会话先用已有信息按本次口令、同 Story 已选模式、项目「任务模式」、自动选择的顺序确定分工。受派节点只执行各自协议。
 - 除全部隔离或用户明确「本次跳过等级检查」外，主会话实际等级须匹配本次要求、项目「主会话要求」或默认 High。仅 Codex CLI 未提供本轮实际等级时，先运行一次 `python3 -I -B .agents/skills/task-implement/scripts/codex-effort.py`（其他安装位置用已知 task-implement 路径）。仅采信退出 0 的等级，同轮复用。不符或仍未知立即停报实际值和要求，不做其他查询或派发。
 - 自动选择默认「主会话实施」。起步上下文不干净选「全部隔离」，高风险或设计后余量不足升为「隔离实施」。指定主会话实施但上下文不通过时停报。
-- 仅主会话在本 Story 首次写代码或做实验前确认实施方，可与拍板合问，设计、咨询和只读复审不提前问。尚未确认只问一次「这次由谁实施？可指定主会话、原生独立实施员或客户端与档位，也可说不指定。」未答等待。已指定或明确「不指定」「按原规则」不重问。仅选隔离分工仍需确认。不指定沿用原分工、等级与原生调度，禁止默认外发。验证、复测和返工复用原选择和会话，换 Story 重置。用户改选从新指令，分工冲突或需换人先核对。选择不代替开工授权或外发许可。
+- 仅主会话在本 Story 首次写代码或做实验前确认实施方，可与拍板合问，设计、咨询和只读复审不提前问。尚未确认只问一次「这次由谁实施？可指定主会话、原生独立实施员或客户端与档位，也可说不指定。」未答等待。已指定或明确「不指定」「按原规则」不重问。仅选隔离分工仍需确认。不指定沿用原分工、等级与原生调度，禁止默认外发。单批复用原选择和会话。多批一次确认默认策略和按批覆盖，复测及返工回主责批次原会话，换 Story 重置。用户改选从新指令，分工冲突或需换人先核对。选择不代替开工授权或外发许可。
+- 新任务按用户指定、项目「实施粒度」、自动判断选择。旧定稿单无声明即单批，不加步骤。多批仅在同一单写 task-batch v1，开工前按已安装协议核对能力，不可降级。多批自动模式至少升到隔离实施，显式主会话实施冲突先核对。按批新建独立会话，串行写入，核验及到期独立 High 检查点通过后默认继续。用户指定暂停点须停报并等明确继续。
+- 多批每个检查点最多 2 轮，最终同版全量后另派全新独立 High 正式复审，最多 5 轮。连续两轮同一阻断未结停报。批次不单独验收、提交或改定稿。
 - `task-handoff` 在 `docs/handoffs/` 起草和修订，用户拍板后定稿。获准开工用 `task-implement` 按表实施，验收前用 `task-review-loop` 派独立只读审查员，最多 5 轮。
 - 原实施员按验收 ID 自检实际入口、行为反例、同类输入与相邻路径、实跑用例和命令、计数与缺口，自行诊断和复测。主会话核对门禁，裁决后将编号问题原文交原实施员，独立审查员复核红绿证据、回归或异议。
-- 明确逻辑缺陷先仅补测试，留未修版本及针对性失败后才改生产。阻断和必须修未结均不通过。仅可靠快照、前证完整且封闭低风险的局部修改可限定增量复核。
+- 明确逻辑缺陷先仅补测试，留未修版本及针对性失败后才改生产。阻断和必须修未结均不通过。仅单批且快照可靠、前证完整、低风险修改封闭时可限定增量复核。
 - 用户确认验收前不勾任务、不提交或推送、不改台账。确认后先按需更新 `HANDOFF_LEDGER.md` 和 `CODEBASE_MAP.md` 再提交。
 
 | 任务模式 | 设计 | 实施与返工 | 只读复审 |
@@ -312,16 +316,12 @@ if [ -n "$RULES_FILE" ]; then
       OUT_TMP="$(mktemp "${TMPDIR:-/tmp}/fish996.XXXXXX")"
       TMP_FILES+=("$OUT_TMP")
       print_managed_rules_block "$EOL_CR" > "$BLOCK_TMP"
-      awk -v bl="$BL" -v el="$EL" -v bf="$BLOCK_TMP" '
-        NR == bl {
-          while ((rc = (getline r < bf)) > 0) print r
-          if (rc < 0) exit 2
-          close(bf)
-          next
-        }
-        NR > bl && NR <= el { next }
-        { print }
-      ' "$RULES_FILE" > "$OUT_TMP"
+      # Stream the untouched bytes verbatim, including an unterminated suffix.
+      {
+        if [ "$BL" -gt 1 ]; then head -n "$((BL-1))" "$RULES_FILE"; fi
+        cat "$BLOCK_TMP"
+        tail -n "+$((EL+1))" "$RULES_FILE"
+      } > "$OUT_TMP"
       cat "$OUT_TMP" > "$RULES_FILE"
       echo "Updated managed rules block in: $RULES_FILE"
     fi

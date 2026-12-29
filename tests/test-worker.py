@@ -108,6 +108,12 @@ class Worker(unittest.TestCase):
         self.assertEqual(args.exists(), run)
         return result
 
+    def test_batch_cannot_use_legacy(self):
+        self.install("copy")
+        (self.project/"brief.md").write_text("```task-batch\n{}\n```\n")
+        self.invoke("codex",run=False,reject=True)
+        self.invoke("gemini",run=True,reject=True)
+
     def test_one_bounded_object(self):
         import runpy
         self.install("copy")

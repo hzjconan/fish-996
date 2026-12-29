@@ -421,4 +421,30 @@ done
 [ ! -e "$legacy/task-check" ] || fail "task-check should be optional"
 pass "Explicit legacy selection stays independent"
 
+# Updating a block must preserve the bytes after it, including an unterminated last line.
+rules="$TMP_ROOT/preserve tail.md"
+printf 'before\r\n<!-- fish-996:task-handoff-rules:begin -->\r\nold\r\n<!-- fish-996:task-handoff-rules:end -->\r\nafter\t ' >"$rules"
+{
+  printf 'before\r\n'
+  awk '{ printf "%s\r\n", $0 }' "$t1_dir/snippet_block.md"
+  printf 'after\t '
+} >"$TMP_ROOT/expected bytes"
+for round in 1 2; do
+  bash "$INSTALL_SH" --with-rules "$rules" --update-rules >/dev/null
+  cmp -s "$TMP_ROOT/expected bytes" "$rules" || fail "block refresh changed surrounding bytes on update $round"
+done
+pass "Mixed rule files keep their exact prefix and unterminated suffix"
+
+for term in 'task-batch' '按批' '独立' '暂停' '检查点' '正式复审' '单批'; do
+  grep -Fq "$term" "$t1_dir/generated.md" || fail "missing installed workflow instruction $term"
+done
+pass "Managed rules distinguish single tasks, batch checkpoints and formal review"
+
+for example in single multi; do
+  cmd="python3 -I -B tests/test-batch.py Lifecycle.test_readme_$example -v"
+  grep -Fxq "$cmd" "$REPO_ROOT/README.md" || fail "missing README example $example"
+  (cd "$REPO_ROOT" && python3 -I -B tests/test-batch.py "Lifecycle.test_readme_$example" -v)
+  pass "README $example example works in an isolated Git project"
+done
+
 echo "ALL $PASS_COUNT TESTS PASSED"

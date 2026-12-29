@@ -20,7 +20,7 @@
 | [`task-handoff`](./skills/task-handoff/SKILL.md) | 核对依赖和接口，起草、修订和定稿执行单 | 规划下一步，准备可独立实施的任务 |
 | [`task-implement`](./skills/task-implement/SKILL.md) | 核验授权、按分工实施与返工、核实最终门禁 | 定稿开工、独立需求、外审返工 |
 | [`task-check`](./skills/task-check/SKILL.md) | 可选的固定验证入口与机器证据 | 项目配置存在并经审核时按 ID 执行 |
-| [`task-review-loop`](./skills/task-review-loop/SKILL.md) | 独立只读复审，核验快照与六类风险，最多 5 轮 | 实施或返工后、确认验收前 |
+| [`task-review-loop`](./skills/task-review-loop/SKILL.md) | 独立只读复审，核验快照与六类风险，正式最多 5 轮 | 实施或返工后、确认验收前 |
 | [`brainstorm`](./skills/brainstorm/SKILL.md) | 多个独立 Agent 发散、匿名交叉质疑、综合收敛，可跨模型调用 Codex / Antigravity CLI | 方案选型、排障假设、产品点子 |
 
 ## 日常使用
@@ -29,13 +29,54 @@
 
 > 推进 Feature 001
 
-**开工前确认实施方。不指定时默认由主会话设计、实施和返工，独立审查员只读复审。** 自动选择会根据上下文和风险调整分工。对于尚未定稿的新任务，模型先起草执行单，通常保存在 `docs/handoffs/`，列出需要拍板的决策后等待你确认。只有你事先明确授权按推荐项直接定稿并实施、已回答实施方问题，且没有阻断时，才会跳过这次等待。
+**开工前确认实施方。单批不指定时默认由主会话设计、实施和返工，独立审查员只读复审。多批由独立实施员按批串行处理。** 自动选择会根据上下文和风险调整分工。对于尚未定稿的新任务，模型先起草执行单，通常保存在 `docs/handoffs/`，列出需要拍板的决策后等待你确认。只有你事先明确授权按推荐项直接定稿并实施、已回答实施方问题，且没有阻断时，才会跳过这次等待。
 
 如果项目里没有对应的任务描述，直接写明目标和验收条件。例如「为文章列表增加收藏功能，刷新后保留收藏状态，先起草执行单」。如果客户端没有自动触发，可明确说「用 task-handoff 推进 Feature 001」。
 
+### 单批小修复与多批交付
+
+新 Story 按用户指定、项目「实施粒度」、自动判断选择。看能否独立验证、直接依赖、状态变化、环境和上下文负担。高风险缺陷仍可单批并严格独审。无声明的冻结旧单和无单的小改动沿用原入口，不加批次参数、记录或额外确认。
+
+- **小修复**　「修复空标签的默认名称，保留非空输入。单批，主会话实施，获准开工。」按[短单示例](tests/fixtures/delivery/short.md)验证空输入和相邻规则。
+- **多批**　「一份单，按 A 展示和 B 导出分批。原生独立实施员 Medium，B 后做检查点。定稿后获准开工，按计划继续。」默认按批创建独立会话，同一时间只有一个写入者。显式主会话实施与多批冲突时先核对。只确认一次默认策略与批次覆盖，另核开工、外发、宿主和用量权限。一个 Story 共用一份冻结单、一次整体验收和最终收口。
+- **暂停与返工**　「B 后暂停」要求 B 核验和组末检查点通过后先停报。「继续这个 Story」仅在明确继续后恢复。导出暴露展示契约缺陷时回 A 的原会话修复，再由 B 的原会话按最新依赖复测。每个检查点最多 2 轮。整单在最新源码上重新跑全量，另派全新独立 High 完整首审，正式复审最多 5 轮。各阶段连续两轮同一阻断未结即停报。
+
+从 fish-996 仓根复现两条离线示例。第一条独立复制安装，检查空值与非空值且不创建实例。第二条在临时 Git 仓使用软链安装和[协议中的 v1 计划](skills/task-implement/references/batches.md)，实跑停写、检查点、同一空白标签断言的修前失败与修后通过、下游复测、历史查询和收口。身份、裁决和用户确认均为合成事件。
+
+```bash
+python3 -I -B tests/test-batch.py Lifecycle.test_readme_single -v
+python3 -I -B tests/test-batch.py Lifecycle.test_readme_multi -v
+```
+
+### 旧项目升级与精确恢复
+
+1. 先保留本机适配修改和未结证据，核实旧写入者已停。旧单、旧 CLI 及旧 v2 父记录仍按原协议续接，无需改写。旧工具不认识多批声明，**调用前**先验版本。不要在运行中换脚本、改定稿单或用同名文件重建实例。
+2. 采用下文方式 3 的[本地安装脚本](scripts/install-skills.sh)将 task-handoff、task-implement 与 task-review-loop 放在同一技能根。仅有独立任务需求时仍可单装。多批原生无清单时沿用项目命令和逐条人工核验。有清单或计划跨端时同根安装 task-check。复制升级前核对覆盖范围，`--force` 会替换选定技能目录。软链更新后也要核对路径和版本。用 `--with-rules … --update-rules` 刷新受管块，块外项目设置保留。
+3. 下面示例改在**目标 Git 仓根**执行。全局或自定义安装时把 skills 换成实际安装目录，保留技能目录的软链路径。只读核对能力和计划，预期多批须得到 protocol 1 和 mode multi。缺能力、版本不符或旧适配器不接受批次参数时停报，禁止改成旧命令整单派发。
+
+```bash
+skills=.agents/skills
+batch="$skills/task-implement/scripts/task-batch.py"
+python3 -I -B "$batch" capabilities
+# 只有涉及跨端时再核对下行，需要配套清单。之后仍须确认宿主能力、实际客户端事件、权限与适配器预览。
+# python3 -I -B "$batch" capabilities --external
+python3 -I -B "$batch" inspect docs/handoffs/example.md
+```
+
+多批仅由可信主会话按[状态、策略与核验协议](skills/task-implement/references/batches.md)操作。获准开工后首次 `start docs/handoffs/example.md`，再用 `apply STORY REVISION` 从标准输入逐条提交 JSON。保存 story 和每次成功操作返回的最新 revision。脚本记录决策和派发，不会常驻或代替宿主启动原生节点。
+
+| 当前需要 | 实际入口与核对 |
+|---|---|
+| 按计划推进 | 先提交 strategy。每到 pending 核权后提交 `{"op":"next"}`，核对 reserved、dispatch 和 expected，再绑定真实节点。done 只触发核验。|
+| 用户要求 B 后暂停 | 提交 `{"op":"pause","after":"B"}`。迟到时停在最近安全边界。明确继续后先 `show STORY REVISION`，确认 paused 再提交 `{"op":"continue"}`，按返回阶段继续。|
+| 共享入口变动 | 在已核验的安全边界查看 stale_entries，提交 `{"op":"refresh"}` 后按 queue 依次复测，保留已登记的返工。未核实的工作区改动须先停报。|
+| 返回上游 | 初次 B 未改源码且已 block 后用 escalate，整单门禁发现问题用 register。主会话裁决后按 queue 提交 `{"op":"repair","batch":"A","issue":"R1"}`。复测已交付的 B 用 `{"op":"retest","batch":"B"}`，尚未交付则 next。|
+| 精确续修 | 原生按 expected 核实同一 node 与 session。跨端按[批次参数](skills/task-implement/references/external-worker.md)绑定 story、batch、revision 和最新父派发的 --record 与 --resume，重新核权。不得猜最近会话或借用其他批的 run。|
+| 证据查询 | 在前述 Python 脚本后接 `history STORY REVISION A`，或 `history-final STORY REVISION 最终派发号`。历史只说明当时结果。整单须重跑计划门禁以及已补充的宿主回归，按 required.host_origins 核对来源。运行证据用 task-check.py 的 `result RUN` 复查当前有效性。版本令牌、关键原件或真实写入者状态不明时停报。|
+
 ### 示例：三个终端并行推进三个 Feature
 
-同一仓库并行开发时，建议每个终端使用独立的 Git 分支和工作树（`git worktree`），避免把其他任务的改动带入实施或复审快照。每个终端各开一个新会话，按下表设置等级并发送第一条消息。
+以下为不同 Story 的单批示例。每个 Story 内仍串行写入。同一仓库并行开发时，建议每个终端使用独立的 Git 分支和工作树（`git worktree`），避免把其他任务的改动带入实施或复审快照。每个终端各开一个新会话，按下表设置等级并发送第一条消息。
 
 | 终端 | 主会话等级 | 可直接复制的提示词 | 预期分工 |
 |---|---|---|---|
@@ -62,13 +103,13 @@
 
 ### 开工前选实施方
 
-仅主会话在本 Story 首次写代码或做实验前确认实施方，可与拍板合问，设计、咨询和只读复审不提前问。尚未确认只问一次「这次由谁实施？可指定主会话、原生独立实施员或客户端与档位，也可说不指定。」未答等待。已指定或明确「不指定」「按原规则」不重问。仅选隔离分工仍需确认。不指定沿用原分工、等级与原生调度，禁止默认外发。验证、复测和返工复用原选择和会话，换 Story 重置。用户改选从新指令，分工冲突或需换人先核对。选择不代替开工授权或外发许可。
+仅主会话在本 Story 首次写代码或做实验前确认实施方，可与拍板合问，设计、咨询和只读复审不提前问。尚未确认只问一次「这次由谁实施？可指定主会话、原生独立实施员或客户端与档位，也可说不指定。」未答等待。已指定或明确「不指定」「按原规则」不重问。仅选隔离分工仍需确认。不指定沿用原分工、等级与原生调度，禁止默认外发。单批复用原选择和会话。多批一次确认默认策略和按批覆盖，复测及返工回主责批次原会话，换 Story 重置。用户改选从新指令，分工冲突或需换人先核对。选择不代替开工授权或外发许可。
 
 例如「隔离实施」只决定分工。「原生独立实施员 Medium，开工」同时给出了实施方和开工授权。Codex 主会话也可选 Gemini 实施，Gemini 主会话可选 Codex 实施。需另有明确的外发许可并核实客户端能力。默认禁提权。经明确授权可通过项目适配器用 `--request-gate` 为本轮一个固定门禁申请客户端原生审批，续接不继承。详见[跨客户端实施与续修](./skills/task-implement/references/external-worker.md)。离线替身只覆盖脚本协议，不能证明真实客户端支持这些选项或模型会遵循提示。
 
 ### 在会话里选分工
 
-「自动选择」通常采用「主会话实施」。复杂并发、数据迁移、安全权限、关键公共契约、设计假设有争议或设计后上下文不足时，升级为「隔离实施」。若开始时已混入其他任务或缺失关键约束，优先采用全部隔离。
+单批的「自动选择」通常采用「主会话实施」，多批自动选择至少采用「隔离实施」。复杂并发、数据迁移、安全权限、关键公共契约、设计假设有争议或设计后上下文不足时，升级为「隔离实施」。若开始时已混入其他任务或缺失关键约束，优先采用全部隔离。
 
 想固定分工时，直接说「主会话实施，推进 Feature 001」「隔离实施，推进 Feature 002」或「全部隔离，推进 Feature 003」。同一 Story 沿用选择，换 Story 重新判断。说「自动选择，继续当前 Story」可恢复自动分流。
 
@@ -118,7 +159,7 @@ python3 -I -B .agents/skills/task-implement/scripts/codex-effort.py
 
 - 起草时，实际写单的一方读取[设计协议与模板](./skills/task-handoff/references/handoff-template.md)。确认推荐项且正文已无条件分支时，主会话只更新执行单顶部。
 - 主会话直接实施时跳过派发规则和隔离实施员协议。仅派实施员时主会话读[派发规则](./skills/task-implement/references/isolation.md)，实施员只读自己的协议。
-- 轻量复审只需[审查协议](./skills/task-review-loop/references/reviewer-protocol.md)。标准档另读清单开头的步骤，按需查相关技术栈。仅快照可靠、前证完整且低风险变化封闭时续审复用未变证据，每轮仍核验快照与真实增量。
+- 轻量复审只需[审查协议](./skills/task-review-loop/references/reviewer-protocol.md)。标准档另读清单开头的步骤，按需查相关技术栈。仅单批在快照可靠、前证完整且低风险变化封闭时续审复用未变证据，每轮仍核验快照与真实增量。
 
 ### 复审前后的 Git 状态核验
 
@@ -202,11 +243,11 @@ npx skills add hzjconan/fish-996 --skill brainstorm
 
 ## 可选的项目验证
 
-从本仓运行 `bash scripts/install-skills.sh --target /path/to/repo/.agents/skills --skill task-check --mode copy`。也支持 symlink。在目标 Git 仓根审核并配置 [固定 ID 和计数](./skills/task-check/references/contract.md)，再运行 `python3 -I -B .agents/skills/task-check/scripts/task-check.py list`。按 [运行示例](./skills/task-check/SKILL.md) 获取私有证据。没有安装或没有清单时沿用项目原入口。无需全局安装、额外规则文件或更改既有分工。
+从本仓运行 `bash scripts/install-skills.sh --target /path/to/repo/.agents/skills --skill task-check --mode copy`。也支持 symlink。在目标 Git 仓根审核并配置 [固定 ID 和计数](./skills/task-check/references/contract.md)，再运行 `python3 -I -B .agents/skills/task-check/scripts/task-check.py list`。按 [运行示例](./skills/task-check/SKILL.md) 获取私有证据。单批没有安装或没有清单时沿用项目原入口。多批能力要求见上文。无需全局安装、额外规则文件或更改既有分工。
 
 ### 实施、验证与返工
 
-原生实施由原实施员自检并交回覆盖表。跨端可并排安装 task-implement 和 task-check，按[新版派发示例](skills/task-implement/references/external-worker.md#推荐使用带派发编号的新版协议)使用 `--checks`、前台或后台运行、按编号等待和核验、同会话续修及可选用量统计。受限验证由授权宿主或客户端单次审批完成。无配套清单时保留旧流程。两端自动测试只使用离线替身。
+原生实施由原实施员自检并交回覆盖表。跨端可并排安装 task-implement 和 task-check，按[新版派发示例](skills/task-implement/references/external-worker.md#推荐使用带派发编号的新版协议)使用 `--checks`、前台或后台运行、按编号等待和核验、同会话续修及可选用量统计。受限验证由授权宿主或客户端单次审批完成。仅单批无配套清单时保留旧流程。多批跨端缺清单必须停报。两端自动测试只使用离线替身。
 
 在本仓根运行 `python3 -I -B tests/test-loop.py`，离线自检两端终态、受限交接和原会话续接。验收表按 ID 给行为反例、同类输入与相邻路径。阻断和必须修均清零后才可通过。按[用量核查](skills/task-implement/references/external-worker.md#可选用量核查)记录获准的角色增量，缺数保持未知。
 

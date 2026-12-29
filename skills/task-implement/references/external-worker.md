@@ -2,7 +2,28 @@
 
 仅主会话在用户选定跨端、明确授权开工和外发后使用。维持一个写入者和独立只读复审。先核实授权覆盖仓库、任务与协议路径、材料和允许的操作，排除凭据、个人数据及禁读内容。只用受信任的工具路径和已隔离的登录环境。宿主若无法隔离、证明实际模型及等级、访问协议或支持所需参数，停报限制。不探查个人配置，不默认换端。
 
+## 多批执行单
+
+普通单批维持旧命令。检测到批次声明须用同版本的 task-batch、task-loop、task-worker 与 task-check，不能退回旧入口。开工和外发分别核实。旧调度器自身不具备防降级检查。
+
+1. 按[批次协议](./batches.md)完成 start、strategy、next。目标 channel 为 external。用返回的 story、batch 和当前 revision，加原有 client、型号、等级、任务和完整门禁预览。仅预览不传 --allow-send，不启动、不产生派发副作用。核对依赖版本、当批范围、通道、门禁和额外权限。自动条件对应的外部映射必须是 test，普通无标记的 check 仍可用。external 展示需宿主处理的全部 ID，host_only 列其中仅允许手动执行的本地项。缺少固定映射或相互矛盾时不得派发。示意命令中的变量均来自本轮已核实的宿主输入。
+
+```bash
+args=("$client" --task "$task" --model "$model" --effort "$effort" --checks "$checks"
+      --story "$story" --batch "$batch" --revision "$revision")
+python3 -I -B "$skill/scripts/task-worker.py" "${args[@]}"
+# 仅实际获准时另选 --run 或 --start
+python3 -I -B "$skill/scripts/task-worker.py" "${args[@]}" --allow-send --run
+```
+
+2. --allow-send 只是宿主对本次授权的确认，不能代替用户授权。实际写入前按仓锁复核预留号、源码和策略。首次不能带续接参数。worker 绑定原派发并返回更新的 revision。--start 用原 dispatch 执行 wait 或 cancel。长任务抢锁返回 busy，不重派。等后台退出后再处理迟到的控制请求。运行锁绑定设备与 inode，丢失或替换时不得确认取消或接受成功，需核实真实进程。取消和终态写入互斥，取消已被接受时不得以成功交回。外部派发号及终态记录不得重建或改写，异常中断、丢失或无法核实先停报。
+3. 核对真实客户端事件和 result，按最新状态令牌用 apply 提交 `{"op":"collect","dispatch":"本次派发号","summary":null}`。仅 done 要把 null 换成核实过的结构化摘要。终态记录封存后不可覆盖。reported 仍待核验，不可直接送审。核验不通过用 return。宿主如在派发后修改暂停策略，应沿用新 revision，不能用旧 worker 回执覆盖新状态。
+4. needs_host_check 先 collect，按本轮审批运行固定 host 命令。在接受宿主交回时冻结父派发和签发索引。子派发 result、wait、verify 以及作为最终宿主来源时均需核实原始归属。旧 run 仅用于追溯，最终证据必须重新运行。每个派发单独保存 .issued 签发索引并逐项核对 .host-* 的身份和内容，不完整或不一致停报。按实际执行逐个交回所有宿主 run，成功与失败均不可漏项。busy 和 host-environment 均未启动，不计且不消耗门禁占位。不得继承单次审批。补齐工具或环境后重新核权，仍在原号上执行。retry 与实际交回共用宿主结果校验，核对时间、源码、来源、有效门禁类型、非空环境及封存证据。实际交回还会用当前可信适配器复核静态映射。请求的 blocked_gate 尚未执行或缺少完整回执时，retry 拒绝且保留原派发。仅其他门禁有回执也不能续派。重新核权后在原派发补跑尚未启动的门禁，已有签发记录但实证丢失则停报，不可重放。终态封存后到 collect 前若源码已变必须停报，异议未裁决不得通过省略编号续接。用 retry 保留新派发号，重做预览并带原批最新 --resume、--record 和 --host-run。反馈绑定该父派发。失去可核实的会话时禁止续接。禁止向另一批借用会话、旧记录或已交回的 run。多批不使用 rebuild，格式修正回原会话。单次审批不得继承。
+5. 整体追溯结束、状态按规则收口后再清理各派发和门禁记录，包括 .seal。下文单批关于修改简报、整单 ready 和重建的说明不适用于多批。实际宿主负责核实外发范围、可恢复性、同用户进程隔离及工具环境。
+
 ## 从调用项目根目录操作
+
+下文未带 --story 的命令均为单批示例。多批只用上文的带编号流程和同版配套工具，按本批到期范围传入 --checks，按 work 中必答编号传入 --issues。
 
 `skill` 取 task-implement 实际安装目录，可为项目复制、软链、全局或自定义路径。传入已定稿的相对路径。无单独立任务可使用获准写入的项目内简报，如 `brief.md`，列出范围、红线、基线、门禁、交付、止损与复审意见。使用普通 Markdown 文件，路径由 ASCII 字母数字、下划线、连字符、点和目录分隔符组成，禁止软链和越界。项目有适配入口时优先遵循项目的命令、门禁与证据约定。
 
@@ -57,9 +78,9 @@ python3 -I -B "$w" result "$d"
 python3 -I -B "$w" "${args[@]}" --resume "$session" --record "$record"
 ```
 
-原生实施沿同一执行单、同一实施员、门禁和复审规则。原生宿主没有派发器时用普通 task-check 及下述人工核验，勿编造 dispatch。跨端 `--run` 同步，`--start` 由单次子进程持锁，不起服务。wait 阻塞在本次私有锁，是否能自动唤醒取决于宿主是否支持后台命令完成通知。无此能力直接前台 wait，不循环查 status。cancel 只写对应锁，由持锁进程检查并清理本轮客户端进程组，不向保存的 PID 发信号。取消或超时先向客户端进程组发 TERM，等待主进程退出最多 30 秒，再强杀同组残留。宿主单独执行的 host、已脱组门禁不一定随客户端退出。宿主强杀、父进程提前退出或进程脱组时须人工核实残留。异常失锁时可通过 status 标记 interrupted。status 只给状态，wait/result 再验当前证据。结束后逐项 task-check clean，再按从新到旧顺序 `python3 -I -B "$w" clean "$d"`，保留尚需续接或复核的父轮记录。
+以下单批原生实施沿同一执行单、同一实施员、门禁和复审规则。原生宿主没有派发器时用普通 task-check 及下述人工核验，勿编造 dispatch。跨端 `--run` 同步，`--start` 由单次子进程持锁，不起服务。wait 阻塞在本次私有锁，是否能自动唤醒取决于宿主是否支持后台命令完成通知。无此能力直接前台 wait，不循环查 status。cancel 只写对应锁，由持锁进程检查并清理本轮客户端进程组，不向保存的 PID 发信号。取消或超时先向客户端进程组发 TERM，等待主进程退出最多 30 秒，再强杀同组残留。宿主单独执行的 host、已脱组门禁不一定随客户端退出。宿主强杀、父进程提前退出或进程脱组时须人工核实残留。异常失锁时可通过 status 标记 interrupted。status 只给状态，wait/result 再验当前证据。结束后逐项 task-check clean，再按从新到旧顺序 `python3 -I -B "$w" clean "$d"`，保留尚需续接或复核的父轮记录。
 
-实施员首次读定稿单，续接核实版本并读未结原文、变更与最新裁决，调用 `python3 -I -B "$checker" run unit --dispatch "$d"` 等固定入口。在私有日志或获准的单独文档中按实施员协议逐验收 ID 对照生产路径、行为反例、同类输入与相邻路径、实跑用例和命令、计数/跳过/退出码、证据与缺口，禁止修改运行中的执行单。末答只交当轮编号、run 列表和逐项结论，如 `{"status":"done","dispatch":"…","runs":["…","…"],"issues":{"R1":{"outcome":"fixed","check":"unit"},"R2":{"outcome":"verified","check":"diff"}}}`。异议用 disputed，需附有可核实的独立依据，留主会话裁决。无代码变更也须交本轮验证。done 仅表示自动核验通过。主会话仍核对真实收集、跳过和异议，独立审查不得省略。
+实施员首次按交付范围读定稿单（多批只读公共约束、本批和直接前置），续接核实版本并读未结原文、变更与最新裁决，调用 `python3 -I -B "$checker" run unit --dispatch "$d"` 等固定入口。在私有日志或获准的单独文档中按实施员协议逐验收 ID 对照生产路径、行为反例、同类输入与相邻路径、实跑用例和命令、计数/跳过/退出码、证据与缺口，禁止修改运行中的执行单。末答只交当轮编号、run 列表和逐项结论，如 `{"status":"done","dispatch":"…","runs":["…","…"],"issues":{"R1":{"outcome":"fixed","check":"unit"},"R2":{"outcome":"verified","check":"diff"}}}`。异议用 disputed，需附有可核实的独立依据，留主会话裁决。无代码变更也须交本轮验证。done 仅表示自动核验通过。主会话仍核对真实收集、跳过和异议，独立审查不得省略。
 
 在 fish-996 仓根用 `python3 -I -B tests/test-loop.py` 离线自检两端真实事件处理、末答解析、proof、宿主交接与续接。只使用合成客户端。末答为单个 JSON 对象（最多 8192 字符，可整段套一层 JSON 围栏），禁止夹叙、重复键或拼接。format 的 stage 区分 event（事件结构）、terminal（流未结束或末答类型、长度）、parse（单对象解析）、fields（回包字段）。按 dispatch 查 status，只有 rebuildable 才考虑手工重整，其余核查错误后原会话续接。候选不能代替证据。
 
@@ -87,16 +108,18 @@ python3 -I -B "$w" "${args[@]}" --run
 python3 -I -B "$w" host integration --dispatch "$d"
 # 明确传回 host 输出的 run（失败同样可传回原实施员诊断），多个外部项重复 --host-run。
 python3 -I -B "$w" "${args[@]}" --resume "$session" --record "$record" --host-run "$run" --run
-# 客户端路径。另获授权，单轮只请求一项。预览与执行的唯一派发编号不同。
+# 客户端路径。另获授权，单轮只请求一项。单批预览与执行的派发编号不同，多批共用 next 或续接时预留的派发号。
 python3 -I -B "$w" "${args[@]}" --request-gate integration
 python3 -I -B "$w" "${args[@]}" --request-gate integration --run
 ```
 
 每个 HOST_COMMANDS 命令中的 ID 与其 gate 须互相匹配，派发、宿主执行与回验均核对。仅宿主映射可省略该命令，其 ID 和 gate 均不得挪用已登记的命令。宿主按仓串行。blocked/busy（退出 2）表示未启动、未占用本派发该 ID。先核实锁已释放、当前版本和授权，再人工决定是否重发。已启动含失败均不可重放。红测需宿主时先只交测试，锁定未修版本。宿主逐项核对权限、映射和版本，失败也经 --host-run 交回原实施员查私有日志和断言，确认有效红测后才改生产，另行申请绿测及完整回归。禁止自动重试或继承审批。
 
-客户端只直接申请本轮列出的完整 host 命令。审批由客户端提供，脚本不提权、不自动审批。一次派发每个外部 ID 仅执行一次，失败或拒绝后续接原会话重新申请。跨端手动交接仅在 needs_host_check 后接受当次声明的外部项和明确登记的 host_only 项，逐条显式授权执行；返回实际失败与受限阻塞分开。重新改动源码须重新跑完整门禁。跨用户、环境不同、父记录已清理或无法证明身份时不放行。
+客户端只直接申请本轮列出的完整 host 命令。审批由客户端提供，脚本不提权、不自动审批。一次派发每个外部 ID 仅执行一次，失败或拒绝后续接原会话重新申请。跨端手动交接仅在 needs_host_check 后接受当次声明的外部项和明确登记的 host_only 项，逐条显式授权执行；返回实际失败与受限阻塞分开。重新改动源码须重新跑当前阶段完整门禁。跨用户、环境不同、父记录已清理或无法证明身份时不放行。
 
 ### 可选用量核查
+
+多批只在已获该次采集授权时加 `--usage-delta`，汇总按[实例、派发和公共角色](./batches.md)逐项给出授权范围。以下旧版按路径格式仅适用单批。
 
 `python3 -I -B "$w" usage "$d1" "$d2" --metrics /tmp/task-usage-XXXXXXXX.jsonl` 只读显式选定的同 Story 派发与可选导出。二者可单用。导出由宿主提供，限当前用户独占 0600 常规文件、256 KiB、最多 256 个不同事件。只用逐次增量，杜绝累计快照、同一调用多编号及原始对话。
 
@@ -153,9 +176,9 @@ R1 演示 fixed，R2 演示 verified 或 disputed。末答 issues 仍逐项给 o
 <!-- task-case B unit TASK_CASE resumed ok -->
 ```
 
-跨端仍按 TASK_LOOP 模板填写原 proof 文件，保留 dispatch、coverage 和 issues，额外填下例 cases。未结异议须裁决后再申请。运行成功的 result 或 wait 重新核实整套证据，有声明时才可得到 review=ready。status 只用于轮询。未声明的旧单仍可 done，须按原验收表人工核对。
+跨端仍按 TASK_LOOP 模板填写原 proof 文件，保留 dispatch、coverage 和 issues，额外填下例 cases。未结异议须裁决后再申请。运行成功的 result 或 wait 重新核实整套证据，单批有声明时才可得到 review=ready。多批有自动条件时最多得到 review=batch，仍须由主会话按协议核验当批及最终整单。status 只用于轮询。未声明的旧单仍可 done，须按原验收表人工核对。
 
-原生宿主用 `run` 获得普通编号，对明确登记且获准的外部项可用 `python3 -I -B "$w" native-host ID` 取得编号。将下列结构独立写入私有 0600 文件，再用 `python3 -I -B "$w" ready brief.md /tmp/task-proof-XXXXXXXX.json "$run"` 核对。原生只接收本仓未绑定派发的当前成功记录，最多 32 项、无跳过。未声明、过期、重复、补造或缺执行行均不通过。追溯后另清理该文件及本次运行记录。两个私有文件均限 64 KiB，文件名随机段 6–32 个字母、数字、下划线或短横线。
+单批原生宿主用 `run` 获得普通编号，对明确登记且获准的外部项可用 `python3 -I -B "$w" native-host ID` 取得编号。将下列结构独立写入私有 0600 文件，再用 `python3 -I -B "$w" ready brief.md /tmp/task-proof-XXXXXXXX.json "$run"` 核对。原生只接收本仓未绑定派发的当前成功记录，最多 32 项、无跳过。未声明、过期、重复、补造或缺执行行均不通过。追溯后另清理该文件及本次运行记录。两个私有文件均限 64 KiB，文件名随机段 6–32 个字母、数字、下划线或短横线。
 
 ```json
 {"cases":{"A":{"entry":"首次保存","counterexample":"重复写入","effect":"只写一条","adjacent":"同号重放"},"B":{"entry":"重新打开","counterexample":"丢失原编号","effect":"核对后仍显示原号","adjacent":"其他账号不可见"}}}

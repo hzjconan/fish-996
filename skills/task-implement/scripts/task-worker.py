@@ -17,9 +17,10 @@ import time
 import uuid
 
 ROOT = Path.cwd().resolve()
-SKILL = Path(__file__).resolve().parents[1]
-PROTOCOL = SKILL / "references/implementer-protocol.md"
-PROBE = SKILL / "scripts/codex-effort.py"
+TASK_BATCH_PROTOCOL = 1
+SKILL = Path(__file__).absolute().parents[1]
+PROTOCOL = SKILL.resolve() / "references/implementer-protocol.md"
+PROBE = SKILL.resolve() / "scripts/codex-effort.py"
 ENV = ("HOME", "PATH", "TMPDIR", "LANG", "LC_ALL", "CARGO_HOME", "RUSTUP_HOME",
        "CARGO_TARGET_DIR", "npm_config_cache", "CARGO_NET_OFFLINE", "npm_config_offline",
        "NPM_CONFIG_OFFLINE", "DEVELOPER_DIR")
@@ -97,7 +98,7 @@ def command(a):
     verification = (f"调度器在 init 核对模型与该型号对应的 {a.effort} 等级，冲突会中止。"
                     if a.client == "gemini" and a.model in GEMINI_EFFORT else
                     "开工和续修前先从可信宿主信息核实模型和等级，请求值不能作证。Codex 等级未知依协议检查。")
-    prompt = f"""你是唯一隔离实施员，只按 {a.task} 和 「{PROTOCOL}」执行。Codex 只读等级检查脚本为「{PROBE}」。
+    prompt = f"""你是本次派发唯一隔离实施员，只按 {a.task} 和 「{PROTOCOL}」执行。Codex 只读等级检查脚本为「{PROBE}」。
 仅加载必要源码和项目规则。实施端 {a.model} 等级 {a.effort}。{verification}无法核实或不符立即停工。{permission}禁止查其他厂商配置、派发、提交和收口。
 先写测试，自己分析并修复，运行规定门禁，留待独立复审。受阻只报固定门禁及原因。末答只发 JSON，
 示例 {{"status":"done","model":"{a.model}","effort":"{a.effort}","gates":["{EXAMPLE}"],"evidence":[{{"gate":"{EXAMPLE}","count":3,"skip":0,"exit":0,"log":"{LOG_PREFIX}XXXXXXXX"}}],"reason":"none"}}。
@@ -121,6 +122,18 @@ gates 最多12项。{GATE_HINT}
         if loop["cases"]:
             proof["cases"]={key:dict(entry="实际入口",counterexample="错误行为",effect="实际效果",adjacent="相邻状态")
                             for key in loop["cases"]}
+        if loop.get("batch"):
+            work = loop["work"]
+            if not work["red_complete"]:
+                prompt = ("本轮仅允许在预先登记的 tests 路径上补反例。生产未改时实跑并保存失败证据，"
+                          "交回 blocked（test）或 needs_host_check，宿主登记 red 前绝不修生产。直接获准门禁已失败时交 blocked 并保留 run、断言和日志。若本轮已有宿主签发或 indexed_red 为真，另有本地红测也须用本轮真实 task-check 失败 run。未复现时可按 done 结构交 disputed 和 proof.basis，等裁决后再交 verified 或补真实红绿。\n")+prompt
+            elif any(i.get("red",{}).get("host") for i in work["issues"]):
+                prompt = ("宿主红测门禁按 red.command 逐项复测，fixed.check 填相同 ID，"
+                          "未取得对应的本轮成功实证时先请求宿主。\n")+prompt
+            elif work["kind"]=="retest":
+                prompt = "仅复测，不改源码。确认缺陷时先交回 blocked 登记新问题。\n"+prompt
+            prompt = ("仅执行 TASK_LOOP 指定批次，重读公共约束、当批范围与直接前置，不加载其他批次历史。"
+                      "自检只交回本次派发，不自行推进或操作批次状态。\n") + prompt
         prompt = prompt.split("末答只发 JSON")[0] + f"""
 首次重读执行单定稿契约和有效任务。续接核对变更、未结原文和本轮 feedback，不重复加载已结历史。先独立诊断并查同类路径。
 普通项用 python3 -I -B <checker> run <ID> --dispatch {d}。host_only 只交宿主。
@@ -213,6 +226,7 @@ class Events:
                     self.observed.add("effort-from-model")
             sid = session(e["thread_id" if codex else "conversation_id"])
             self.identity(not self.args.resume or self.args.resume == sid)
+            self.identity(sid not in getattr(self.args,"forbidden_sessions",()))
             self.sid = sid
             return
         require(self.sid)
@@ -242,7 +256,10 @@ class Events:
                 # Only the legacy Codex completion has an untagged per-turn counter.
                 # Never infer deltas or retain arbitrary source labels.
                 tagged = {"mode", "source", "cumulative"}.intersection(usage)
-                if not codex and not tagged:
+                multi=bool(getattr(self.args,"story",None))
+                if multi and not self.args.usage_delta:
+                    return
+                if (multi or not codex) and not tagged:
                     # agy may return a running conversation total on resumption.
                     return
                 source = usage.get("source")
@@ -254,6 +271,11 @@ class Events:
                               if key in ("input_tokens", "output_tokens", "cached_input_tokens",
                                          "reasoning_output_tokens") and type(n) is int and 0 <= n <= 10**12}
 
+                if multi and "id" in usage:
+                    if not isinstance(usage["id"],str) or not re.fullmatch("[a-zA-Z0-9_-]{1,64}",usage["id"]):
+                        self.usage=None
+                        return
+                    self.usage["id_digest"]=hashlib.sha256(usage["id"].encode()).hexdigest()
                 if tagged:
                     self.usage["source_digest"] = hashlib.sha256(source.encode()).hexdigest()
                 for part, total in (("cached_input_tokens","input_tokens"),("reasoning_output_tokens","output_tokens")):
@@ -391,6 +413,20 @@ def execute(args, identity):
 
 def main():
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
+    # During a partial upgrade never execute an old companion to discover
+    # whether it understands an explicitly requested batch.
+    multi=any(arg.split("=",1)[0] in ("--story","--batch","--revision") for arg in sys.argv[1:])
+    for name in ("task-loop","task-batch"):
+        path=SKILL/"scripts"/(name+".py")
+        try:
+            if not path.is_file():
+                raise OSError()
+            if multi and f"TASK_BATCH_PROTOCOL = {TASK_BATCH_PROTOCOL}" not in path.read_bytes().decode().splitlines():
+                print(json.dumps(dict(status="blocked",reason="incompatible-"+name)))
+                return 2
+        except (OSError,UnicodeError):
+            print(json.dumps(dict(status="blocked",reason="missing-"+name)))
+            return 2
     loop = runpy.run_path(str(SKILL/"scripts/task-loop.py"))
     if sys.argv[1:2] and sys.argv[1] in loop["ACTIONS"]:
         result, code = loop["entry"](globals())
@@ -407,6 +443,11 @@ def main():
     parser.add_argument("--request-gate", action="append", metavar="GATE",
                         help="request native approval for one adapter-defined gate this turn")
     parser.add_argument("--checks")
+    parser.add_argument("--story")
+    parser.add_argument("--batch")
+    parser.add_argument("--revision")
+    parser.add_argument("--allow-send", action="store_true")
+    parser.add_argument("--usage-delta",action="store_true")
     parser.add_argument("--issues")
     parser.add_argument("--host-run", action="append")
     parser.add_argument("--feedback", help="private JSON note bound to the parent dispatch")
@@ -422,6 +463,21 @@ def main():
         args.request_gate = args.request_gate[0]
     try:
         identity = validate(args)
+        batch = runpy.run_path(str(SKILL/"scripts/task-batch.py"))
+        marked = bool(batch["MARKER"].search((ROOT/args.task).read_text(encoding="utf-8")))
+        if marked:
+            require(args.checks and args.story and args.batch and args.revision)
+            if batch.get("TASK_BATCH_PROTOCOL")!=TASK_BATCH_PROTOCOL:
+                print(json.dumps(dict(status="blocked",reason="incompatible-task-batch")))
+                return 2
+            try:
+                batch["capabilities"](True)
+            except ValueError as exc:
+                print(json.dumps(dict(status="blocked",reason=str(exc))))
+                return 2
+        else:
+            require(all(v is None for v in (args.story,args.batch,args.revision)) and not args.allow_send and not args.usage_delta)
+            require(not os.path.lexists(batch["ANCHOR"]) and not os.path.lexists(batch["STATE"]))
     except (ValueError, OSError, TypeError, KeyError, RecursionError):
         parser.error("invalid gate, model, task, timeout or resume evidence")
     if not args.checks and (args.start or any(x is not None for x in (args.checks, args.host_run, args.issues,
@@ -445,6 +501,9 @@ def main():
             require(stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid()
                     and info.st_nlink == 1 and stat.S_IMODE(info.st_mode) == 0o600)
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            if not args.story:
+                require(not os.path.lexists(batch["ANCHOR"]) and not os.path.lexists(batch["STATE"])
+                        and not batch["MARKER"].search((ROOT/args.task).read_text(encoding="utf-8")))
             if args.checks:
                 result, code = loop["entry"](globals(),args,identity)
                 print(json.dumps(result))

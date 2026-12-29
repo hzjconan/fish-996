@@ -67,6 +67,12 @@ class Runner(unittest.TestCase):
         self.assertEqual(self.call("list", code=2)["reason"], "use-project-entry")
         self.call("run", "unit", cwd=self.base, code=2)
 
+    def test_batch_missing_story_does_not_run(self):
+        self.tool.write_text("open('ran','w').close()")
+        self.call("run","unit","--story","a"*32,"--dispatch","d"*32,code=2)
+        self.call("run","unit","--story","a"*32,code=2)
+        self.assertFalse((self.root/"ran").exists())
+
     def test_private_and_current(self):
         self.tool.write_text("import os,sys\nassert 'FAKE_API_TOKEN' not in os.environ and 'PYTHONPATH' not in os.environ\n"
                              "print('secret'*10000)\nprint('diagnostic', file=sys.stderr)\n"+OK)

@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import re
+import runpy
 import secrets
 import signal
 import shutil
@@ -14,6 +15,8 @@ import sys
 import tempfile
 import time
 
+TASK_BATCH_PROTOCOL = 1
+BATCH_SCRIPT = Path(__file__).absolute().parents[2]/"task-implement/scripts/task-batch.py"
 ROOT = Path.cwd().resolve()
 HERE = ROOT.stat()
 PROJECT = hashlib.sha256(os.fsencode(ROOT)).hexdigest()[:24] + f"-{HERE.st_dev}-{HERE.st_ino}"
@@ -220,9 +223,10 @@ def report(row):
     return result, 0 if row["status"] == "passed" else 1
 
 
-def active_dispatch(dispatch):
+def active_dispatch(dispatch, identity=None):
     with private(f"/tmp/task-worker-{dispatch}.lock") as lock:
-        require(os.fstat(lock.fileno()).st_size == 0)
+        info=os.fstat(lock.fileno())
+        require(info.st_size==0 and (identity is None or [info.st_dev,info.st_ino]==identity))
         try:
             fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
         except BlockingIOError:
@@ -230,9 +234,90 @@ def active_dispatch(dispatch):
         raise ValueError()
 
 
-def run(key, item, prefix, dispatch=None, reuse=None, host=None):
+def scope(story, dispatch, key, origin=None):
+    return runpy.run_path(str(BATCH_SCRIPT))["gate_scope"](story,dispatch,key,origin)
+
+
+def final_claim(dispatch,key):
+    require(re.fullmatch("[a-f0-9]{32}",dispatch) and re.fullmatch(ID,key))
+    return Path(f"/tmp/task-check-{PROJECT}-{dispatch}.host-{key}")
+
+
+def stamp_file(rid):
+    return record(rid).with_suffix(".seal")
+
+
+def stamp(rid):
+    with private(record(rid)) as handle:
+        info = os.fstat(handle.fileno())
+        require(info.st_size<=4096)
+        return hashlib.sha256(handle.read()+f":{info.st_ino}:{info.st_ctime_ns}".encode()).hexdigest()
+
+
+def host_environment(key, original, policy, parent=None, *, batch=None):
+    """One policy/type check for issuing and validating host evidence."""
+    require(original["kind"]=="external" or original==policy)
+    require(policy["gate"]==original["gate"] and policy["kind"] in ("test","check")
+            and isinstance(policy["argv"],list) and policy["argv"]
+            and all(isinstance(arg,str) and arg for arg in policy["argv"])
+            and type(policy["timeout"]) is int and 1<=policy["timeout"]<=14400)
+    if parent is not None:
+        require(key in parent["checks"] and (key in parent.get("host_only",[]))==
+                (original["kind"]!="external"))
+        if any(k==key for k,_ in parent.get("cases",{}).values()):
+            require(policy["kind"]=="test")
+    if batch and batch.get("requires_test"):
+        require(policy["kind"]=="test")
+    return environment(policy)
+
+
+def validate_host_result(parent, key, item, policy=None):
+    """Only an actual, attributable success or failure is transferable."""
+    require(item["host"] and item["check"]==key and item["dispatch"]==parent["dispatch"]
+            and item["started_ns"]>=parent["started_ns"] and item["status"] in ("passed","failed")
+            and item["environment"] and item["source"]==parent["source"])
+    if "story" in parent:
+        require(item["batch"]==dict(story=parent["story"],batch=parent["batch"],channel="external"))
+        with private(stamp_file(item["run"])) as seal:
+            require(os.fstat(seal.fileno()).st_size<=65536)
+            data=json.load(seal,object_pairs_hook=distinct)
+            require(data["stamp"]==stamp(item["run"]) and data["policy"])
+            require(policy is None or policy==data["policy"])
+            policy=data["policy"]
+    require(policy and item["gate"]==policy["gate"] and item["kind"]==policy["kind"]
+            and item["environment"]==host_environment(key,config()[0][key],policy,parent))
+
+
+def count_attempt(worker, rid):
+    """Record each authorized local invocation before it can fail or be retried.
+
+    The checker holds the project lock shared with host issuance. Synchronize
+    this short update with the worker's terminal snapshot as well.
+    """
+    path=f"/tmp/task-worker-{worker['dispatch']}"
+    with private(path+".runs",os.O_RDWR) as fence:
+        fcntl.flock(fence,fcntl.LOCK_EX)
+        require(os.fstat(fence.fileno()).st_ino==worker["runs_inode"])
+        with private(path) as current:
+            require(json.loads(current.read(65537),object_pairs_hook=distinct)==worker)
+        with private(path+".issued",os.O_RDWR) as index:
+            require(os.fstat(index.fileno()).st_ino==worker["issued_inode"]
+                    and os.fstat(index.fileno()).st_size<=32768)
+            data=json.load(index,object_pairs_hook=distinct)
+            require(data["dispatch"]==worker["dispatch"])
+            runs=data.get("local")
+            # Overflow means incomplete coverage, never a truncated total.
+            data["local"]=runs+[rid] if isinstance(runs,list) and len(runs)<128 else None
+            store(index,data)
+
+
+def run(key, item, prefix, dispatch=None, reuse=None, host=None, batch=None, *,
+        parent=None, reserve_host=None):
     require(dispatch is None or re.fullmatch("[a-f0-9]{32}", dispatch))
-    if dispatch and not host:
+    local = batch is not None
+    if local:
+        require(dispatch and not reuse)
+    if dispatch and not host and not local:
         state = Path(f"/tmp/task-worker-{dispatch}")
         with private(state) as file:
             data = json.loads(file.read(65537), object_pairs_hook=distinct)
@@ -240,7 +325,9 @@ def run(key, item, prefix, dispatch=None, reuse=None, host=None):
                     and data["version"] == 2 and data["status"] == "running"
                     and data["manifest"] == hashlib.sha256(config_bytes()).hexdigest()
                     and key in data["checks"] and key not in data.get("host_only",[]))
-        active_dispatch(dispatch)
+        active_dispatch(dispatch,data.get("lock_identity"))
+        if data.get("story"):
+            batch = dict(story=data["story"],batch=data["batch"],channel="external")
     original = item
     if host is not None:
         require((item["kind"] == "external" or (dispatch and item == host)) and host["gate"] == item["gate"]
@@ -251,7 +338,19 @@ def run(key, item, prefix, dispatch=None, reuse=None, host=None):
     source = fingerprint()
     checks, current_prefix = config()
     require(checks[key] == original and current_prefix == prefix)
-    env = environment(item)
+    if host is not None:
+        env = host_environment(key,original,host,parent,batch=batch)
+        if not env:
+            return dict(status="blocked",reason="host-environment",check=key,gate=item["gate"]),2
+        started_ns = time.time_ns()
+        if parent is not None:
+            require(dispatch==parent["dispatch"] and started_ns>=parent["started_ns"])
+            if parent["status"]=="needs_host_check":
+                require(source==parent["source"])
+        if reserve_host is not None:
+            reserve_host()
+    else:
+        env=environment(item)
     if reuse:
         require(item.get("reuse_inputs") and env and not host)
         previous, code = query("result", reuse)
@@ -259,14 +358,30 @@ def run(key, item, prefix, dispatch=None, reuse=None, host=None):
                 and previous.get("environment") == env and previous["source"] == source)
         return dict(previous, reused_from=reuse), 0
     rid = secrets.token_hex(8)
+    if dispatch and not host and not local and batch and data.get("usage_authorized") is True:
+        count_attempt(data,rid)
     path = f"/tmp/{prefix}.{rid}"
     create = os.O_CREAT | os.O_EXCL | os.O_RDWR
+    if batch and batch["channel"]=="final" and host:
+        claim_path = final_claim(dispatch,key)
+        require(not os.path.lexists(claim_path))
+        with private(Path(str(claim_path)+".issued"),create) as fence:
+            with private(claim_path,create) as claim:
+                claim.write(rid.encode())
+                claim.flush()
+                os.fsync(claim.fileno())
+                batch["claim"] = [os.fstat(claim.fileno()).st_ino,os.fstat(fence.fileno()).st_ino]
+                store(fence,dict(run=rid,claim=batch["claim"]))
+                os.fsync(fence.fileno())
     with private(record(rid), create) as state, private(path, create) as log:
         start = time.monotonic()
         row = dict(run=rid, project=PROJECT, source=source, check=key, gate=item["gate"],
-                   dispatch=dispatch, started_ns=time.time_ns(), environment=env, host=host is not None,
+                   dispatch=dispatch, started_ns=started_ns if host is not None else time.time_ns(),
+                   environment=env, host=host is not None,
                    digest=None, kind=item["kind"], status="running", reason=None, elapsed_ms=0,
                    exit=None, timeout=False, count=0, skip=0, log=path, inode=os.fstat(log.fileno()).st_ino)
+        if batch:
+            row["batch"] = batch
         log.write(("argv="+json.dumps(item["argv"])+"\n").encode())
         log.flush()
         store(state, row)
@@ -283,7 +398,10 @@ def run(key, item, prefix, dispatch=None, reuse=None, host=None):
         row["status"] = "failed" if row["reason"] else "passed"
         row["digest"] = digest_log(log)
         store(state, row)
-    if dispatch and not host and row["status"] == "passed":
+    if batch:
+        with private(stamp_file(rid),create) as seal:
+            store(seal,dict(stamp=stamp(rid),policy=host))
+    if dispatch and not host and not local and row["status"] == "passed":
         # A single project lock serializes updates. Keep the latest successful
         # locator per check even if the client's final JSON is malformed.
         with private(f"/tmp/task-worker-{dispatch}.runs", os.O_RDWR) as index:
@@ -302,6 +420,9 @@ def query(op, rid):
         row = json.load(f, object_pairs_hook=distinct)
         fields = {"dispatch", "started_ns", "environment", "host", "digest"}
         modern = "digest" in row
+        if "batch" in row:
+            require(modern and row["dispatch"] and isinstance(row["batch"],dict))
+            fields.add("batch")
         if modern:
             require(fields <= row.keys() and type(row["host"]) is bool and type(row["started_ns"]) is int)
             require(row["dispatch"] is None or re.fullmatch("[a-f0-9]{32}", row["dispatch"]))
@@ -322,8 +443,27 @@ def query(op, rid):
         with private(path) as log:
             info = os.fstat(log.fileno())
             require(info.st_ino == row["inode"] and info.st_size > 0)
+            if row.get("batch",{}).get("channel")=="final" and row["host"]:
+                claim=final_claim(row["dispatch"],row["check"])
+                fence=Path(str(claim)+".issued")
+                with private(claim) as marker, private(fence) as issued:
+                    require(marker.read(17)==rid.encode() and os.fstat(issued.fileno()).st_size<=256)
+                    identity=[os.fstat(marker.fileno()).st_ino,os.fstat(issued.fileno()).st_ino]
+                    require(identity==row["batch"]["claim"]
+                            and json.load(issued,object_pairs_hook=distinct)==dict(run=rid,claim=identity))
             if op == "clean":
                 require(row["status"] != "running")
+                if "batch" in row or os.path.lexists(stamp_file(rid)):
+                    info = ROOT.stat()
+                    stem = Path(f"/tmp/task-batch-{info.st_dev}-{info.st_ino}")
+                    require(not os.path.lexists(stem.with_suffix(".active"))
+                            and not os.path.lexists(stem.with_suffix(".json")))
+                    require("batch" in row)
+                    if row["batch"]["channel"]=="final" and row["host"]:
+                        claim.unlink()
+                        fence.unlink()
+                    with private(stamp_file(rid)):
+                        stamp_file(rid).unlink()
                 os.unlink(path)
                 state.unlink()
                 return dict(status="cleaned", run=rid), 0
@@ -331,6 +471,13 @@ def query(op, rid):
                 return row, 0 if op == "status" else 1
             if modern:
                 require(row["digest"] == digest_log(log))
+            if "batch" in row:
+                with private(stamp_file(rid)) as seal:
+                    require(os.fstat(seal.fileno()).st_size<=65536)
+                    sealed=json.load(seal,object_pairs_hook=distinct)
+                    require(sealed["stamp"]==stamp(rid))
+                    if row["host"]:
+                        require(sealed["policy"] and row["environment"] and environment(sealed["policy"])==row["environment"])
             if row["status"] == "passed":
                 require(row["exit"] == 0 and not row["timeout"] and row["reason"] is None)
                 if row["kind"] == "test":
@@ -370,7 +517,16 @@ def main(args):
                                 for k, v in checks.items()}), 0
         key = args[1]
         options = dict(zip(args[2::2], args[3::2]))
-        require(len(options)*2 == len(args)-2 and set(options) <= {"--dispatch", "--reuse"})
+        require(len(options)*2 == len(args)-2 and set(options) <= {"--dispatch", "--reuse","--story"})
+        if "--story" in options:
+            require("--dispatch" in options and "--reuse" not in options)
+            dispatch = options["--dispatch"]
+            if not BATCH_SCRIPT.is_file():
+                return dict(status="blocked",reason="missing-task-implement"),2
+            if f"TASK_BATCH_PROTOCOL = {TASK_BATCH_PROTOCOL}" not in BATCH_SCRIPT.read_text(encoding="utf-8").splitlines():
+                return dict(status="blocked",reason="incompatible-task-implement"),2
+            batch = scope(options["--story"],dispatch,key)
+            return run(key,checks[key],prefix,dispatch,batch=batch)
         return run(key, checks[key], prefix, options.get("--dispatch"), options.get("--reuse"))
     require(len(args) == 2 and args[0] in ("status", "result", "clean"))
     return query(*args)
