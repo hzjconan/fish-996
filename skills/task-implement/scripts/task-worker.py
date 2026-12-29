@@ -31,6 +31,9 @@ RECORD_PREFIX = "task-worker-"
 REQUEST_GATES = {}
 HOST_GATES = {}
 HOST_COMMANDS = {}
+# Explicit manual host fallback only. Not eligible for client approval.
+HOST_LOCAL = {}
+NATIVE_HOST = set()
 GEMINI_EFFORT = {"gemini-helium-high": "high", "gemini-helium-medium": "medium"}
 EXAMPLE = "unit"
 GATE_HINT = "按任务将实际门禁归为 unit、test、lint、typecheck、build、diff、integration、format、docs、check，原命令和计数行写入日志。"
@@ -115,12 +118,16 @@ gates 最多12项。{GATE_HINT}
                                       green="同断言复测结果", regression="同类与全量结果") for key in ids})
         blocked = dict(dispatch=d, status="needs_host_check" if loop["external"] else "blocked",
                        blocked_gate=gate, reason="permission")
+        if loop["cases"]:
+            proof["cases"]={key:dict(entry="实际入口",counterexample="错误行为",effect="实际效果",adjacent="相邻状态")
+                            for key in loop["cases"]}
         prompt = prompt.split("末答只发 JSON")[0] + f"""
-重读最新执行单与全部反馈。普通项用 python3 -I -B <checker> run <ID> --dispatch {d}。
+首次重读执行单定稿契约和有效任务。续接核对变更、未结原文和本轮 feedback，不重复加载已结历史。先独立诊断并查同类路径。
+普通项用 python3 -I -B <checker> run <ID> --dispatch {d}。host_only 只交宿主。
 external 仅按本轮获准命令申请，否则交接。查 host_result 日志，失败先返工再交接，已交回的成功项不重复列入 runs（无其余项填 []）。
 以下仅为结构，替换示例为实证。末答仅一个 JSON 对象，最多 8192 字符。
 受阻 {json.dumps(blocked)}。仅待宿主外部项用 needs_host_check，其他用 blocked，填写实际 ID 和原因 {','.join(REASONS[1:])}。
-完成 {json.dumps(done,ensure_ascii=False)}。逐项填实际 check 和 outcome。
+完成 {json.dumps(done,ensure_ascii=False)}。逐项填实际 check 和 outcome。cases 逐 ID 写实，不可缺项或带缺口。
 完成前原地写已有 proof 文件（0600、≤64 KiB，不换 inode），初次也必填
 {json.dumps(proof,ensure_ascii=False)}
 fixed 按上例，verified 或 disputed 的证明改填 {{"basis":"可复核依据"}}。禁止凭据与原始事件。
@@ -232,9 +239,12 @@ class Events:
         if self.complete:
             usage = (e if codex else e["result"]).get("usage")
             if isinstance(usage, dict):
-                # Untagged legacy counters are per turn. Never infer a delta from
-                # a snapshot or retain arbitrary source labels in the record.
+                # Only the legacy Codex completion has an untagged per-turn counter.
+                # Never infer deltas or retain arbitrary source labels.
                 tagged = {"mode", "source", "cumulative"}.intersection(usage)
+                if not codex and not tagged:
+                    # agy may return a running conversation total on resumption.
+                    return
                 source = usage.get("source")
                 if tagged and (tagged != {"mode", "source"} or usage["mode"] != "delta"
                                or not isinstance(source, str)
@@ -399,6 +409,9 @@ def main():
     parser.add_argument("--checks")
     parser.add_argument("--issues")
     parser.add_argument("--host-run", action="append")
+    parser.add_argument("--feedback", help="private JSON note bound to the parent dispatch")
+    parser.add_argument("--host-only", help="manual fallback for adapter-approved ordinary checks")
+    parser.add_argument("--review-round", type=int, help="target review number, independent of dispatch ordinal")
     action = parser.add_mutually_exclusive_group()
     action.add_argument("--run", action="store_true")
     action.add_argument("--start", action="store_true")
@@ -411,7 +424,8 @@ def main():
         identity = validate(args)
     except (ValueError, OSError, TypeError, KeyError, RecursionError):
         parser.error("invalid gate, model, task, timeout or resume evidence")
-    if not args.checks and (args.start or any(x is not None for x in (args.checks, args.host_run, args.issues))):
+    if not args.checks and (args.start or any(x is not None for x in (args.checks, args.host_run, args.issues,
+                                                                    args.feedback,args.host_only,args.review_round))):
         parser.error("new protocol requires checks")
     if args.checks and not (args.run or args.start):
         result, code = loop["entry"](globals(),args,identity)

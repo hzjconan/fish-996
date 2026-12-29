@@ -44,7 +44,13 @@ if mode=="unterminated": sys.exit()
 if mode=="failed-transfer":
     result=contract["host_result"][0]
     assert result["status"]=="failed" and result["exit"]==4 and P(result["log"]).is_file()
-if mode in ("blocked","failed-transfer"):
+if mode=="diagnose":
+    assert contract["feedback"]=="check adjacent case"
+    assert contract["host_result"][0]["status"]=="failed"
+    P("fixed").touch()
+if mode=="local-host":
+    answer=dict(status="needs_host_check",blocked_gate="unit",reason="permission",dispatch=d)
+elif mode in ("blocked","failed-transfer"):
     answer=dict(status="needs_host_check",blocked_gate="external",reason="permission",dispatch=d)
 else:
     runs=[]
@@ -55,7 +61,7 @@ else:
         with P("../runs").open("a") as seen: print(runs[-1],file=seen)
     elif mode=="old":
         runs.append(P("../old").read_text())
-    elif mode!="host":
+    elif mode not in ("host","host-matrix"):
         cmd=[sys.executable,"-I","-B",contract["checker"],"run","unit","--dispatch",d]
         row=json.loads(subprocess.check_output(cmd))
         runs.append(row["run"])
@@ -81,6 +87,16 @@ else:
           issues={key:dict(basis="unit test") for key in contract["issues"]})))
     if mode=="missing": answer["runs"]=[]
     if not contract["issues"]: answer["issues"]={}
+    if mode in ("matrix","diagnose","short","gap","dispute","empty","host-matrix"):
+        path=P(contract["proof"])
+        proof=json.loads(path.read_text())
+        case=dict(entry="save",effect="one write",counterexample="drops id",adjacent="reload")
+        proof["cases"]={"SAVE":case,"RETRY":case}
+        if mode=="short": proof["cases"].pop("RETRY")
+        if mode=="gap": proof["cases"]["SAVE"]["gap"]="pending"
+        if mode=="empty": case["effect"]=" "
+        if mode=="dispute": answer["issues"]["R1"]["outcome"]="disputed"
+        path.write_text(json.dumps(proof))
     if mode=="omit": answer["issues"]={}
     if mode=="round": answer["dispatch"]="a"*32
 reply="secret" if mode=="format" else json.dumps(answer)
@@ -238,6 +254,145 @@ raise SystemExit(w['main']())
                 self.assertFalse(row.get("rebuildable"))
                 self.call("rebuild",row["dispatch"],(self.base/"old").read_text(),code=2)
 
+    def plan(self, gate="unit"):
+        (self.root/"brief.md").write_text(
+            f"<!-- task-case SAVE {gate} TASK_CASE save ok -->\n"
+            f"<!-- task-case RETRY {gate} TASK_CASE retry ok -->\n")
+        self.tool.write_text("print('TASK_CASE save ok\\nTASK_CASE retry ok\\nTASK_CHECK count=2 skip=0')")
+
+    def test_declared_cases_before_review(self):
+        self.plan()
+        for mode in ("ok","short","gap","empty","dispute"):
+            with self.subTest(mode=mode):
+                a=self.invoke(mode,code=1)
+                self.assertNotEqual(a["status"],"done")
+        self.tool.write_text("print('TASK_CASE save ok\\nTASK_CHECK count=22 skip=0')")
+        self.assertEqual(self.invoke("matrix",code=1)["reason"],"missing-case")
+        self.plan()
+        a=self.invoke("matrix")
+        self.assertEqual(a["review"],"ready")
+        self.assertEqual(self.call("result",a["dispatch"])["review"],"ready")
+
+    def test_native_actual_logs(self):
+        self.plan()
+        proof=dict(entry="route",effect="one write",adjacent="reload",counterexample="blind retry")
+        with tempfile.NamedTemporaryFile(prefix="task-proof-",dir="/tmp",mode="w") as out:
+            args=["ready","brief.md",out.name]
+            json.dump(dict(cases=dict(SAVE=proof,RETRY=proof)),out)
+            out.flush()
+            row=self.call("run","unit",script=self.check)
+            self.assertEqual(self.call(*args,row["run"])["review"],"ready")
+            self.call(*args,row["run"],row["run"],code=2)
+            self.tool.write_text("print('TASK_CASE save ok\\nTASK_CHECK count=2 skip=0')")
+            self.call(*args,row["run"],code=2)
+            row=self.call("run","unit",script=self.check)
+            self.assertEqual(self.call(*args,row["run"],code=2)["reason"],"missing-case")
+
+    def test_declared_freshness_and_unique_cases(self):
+        self.plan()
+        a=self.invoke("matrix")
+        (self.root/"change").touch()
+        self.assertNotEqual(self.call("status",a["dispatch"]).get("review"),"ready")
+        with open(a["record"]+".lock","r+b") as busy:
+            fcntl.flock(busy,fcntl.LOCK_EX)
+            self.assertNotIn("review",self.call("status",a["dispatch"]))
+        self.call("result",a["dispatch"],code=2)
+        for text in ["TASK_CASE save ok", "TASK_CASE retry ok", "TASK_CASE save ok\\nTASK_CASE save ok\\nTASK_CASE retry ok"]:
+            self.tool.write_text(f"print('{text}\\nTASK_CHECK count=12 skip=0')")
+            self.assertEqual(self.invoke("matrix",code=1)["reason"],"missing-case")
+        for line in ("<!-- task-case BAD -->","<!-- task-case SAVE unit TASK_CASE new ok -->",
+                     "<!-- task-case NEW unit TASK_CASE save ok -->",
+                     "<!-- task-case NEW unknown TASK_CASE new ok -->"):
+            self.plan()
+            with (self.root/"brief.md").open("a") as file: print(line,file=file)
+            self.assertEqual(self.invoke("matrix",code=2)["reason"],"case-plan")
+
+    def test_native_host_opt_in(self):
+        self.plan("external")
+        self.call("native-host","external",code=2)
+        self.adapter.write_text(self.adapter.read_text().replace("raise SystemExit",
+            "w['NATIVE_HOST'].add('external')\nraise SystemExit"))
+        self.call("native-host","external","extra",code=2)
+        receipt=self.call("native-host","external")
+        self.assertIsNone(receipt["dispatch"])
+        proof=dict(entry="route",effect="one write",adjacent="reload",counterexample="blind retry")
+        with tempfile.NamedTemporaryFile(prefix="task-proof-",dir="/tmp",mode="w") as out:
+            json.dump(dict(cases=dict(SAVE=proof,RETRY=proof)),out)
+            out.flush()
+            args=["ready","brief.md",out.name,receipt["run"]]
+            self.assertEqual(self.call(*args)["review"],"ready")
+            Path(receipt["log"]).write_text("forged")
+            self.call(*args,code=2)
+
+    def test_host_fallback_multiple(self):
+        self.plan()
+        self.adapter.write_text(self.adapter.read_text().replace("raise SystemExit",
+            f"w['HOST_LOCAL'].update(unit={self.item!r},other={dict(self.item,gate='other')!r})\nraise SystemExit"))
+        cfg=json.loads(self.cfg.read_text())
+        cfg["checks"]["other"]=dict(self.item,gate="other")
+        self.cfg.write_text(json.dumps(cfg))
+        a=self.invoke("local-host","--host-only","unit,other",checks="unit,other",code=2)
+        x,y=[self.call("host",k,"--dispatch",a["dispatch"]) for k in ("unit","other")]
+        self.assertEqual(self.invoke("host-matrix","--resume",SID,"--record",a["record"],
+            "--host-run",x["run"],"--host-run",y["run"],checks="unit,other")["review"],"ready")
+
+    def test_local_host_roundtrip(self):
+        self.plan()
+        self.adapter.write_text(self.adapter.read_text().replace("raise SystemExit",
+            f"w['HOST_LOCAL']['unit']={self.item!r}\nraise SystemExit"))
+        a=self.invoke("local-host","--host-only","unit",code=2)
+        cmd=("host","unit","--dispatch",a["dispatch"])
+        receipt=self.call(*cmd)
+        self.call(*cmd,code=2)
+        b=self.invoke("host","--host-run",receipt["run"],"--resume",SID,"--record",a["record"],code=1)
+        self.assertEqual(b["reason"],"case-proof")
+        c=self.invoke("host-matrix","--host-run",receipt["run"],"--resume",SID,"--record",a["record"])
+        self.assertEqual(c["review"],"ready")
+        self.assertEqual(self.call("result",c["dispatch"])["runs"],[receipt["run"]])
+        self.invoke("local-host",code=1)
+        self.call("native-host","unit",code=2)
+        self.invoke("local-host","--host-only","unit","--request-gate","integration",code=2)
+        cfg=json.loads(self.cfg.read_text())
+        cfg["checks"]["unit"]["timeout"]+=1
+        self.cfg.write_text(json.dumps(cfg))
+        self.invoke("local-host","--host-only","unit",code=2)
+
+    def test_failure_feedback_to_same_worker(self):
+        self.plan()
+        self.tool.write_text("import pathlib,sys\nif not pathlib.Path('fixed').exists(): sys.exit(4)\n"+self.tool.read_text())
+        for client in ("codex","gemini"):
+            (self.root/"fixed").unlink(missing_ok=True)
+            a=self.invoke("blocked",client=client,checks="external",code=2)
+            bad=self.call("host","external","--dispatch",a["dispatch"],code=1)
+            self.assertEqual(bad["exit"],4)
+            with tempfile.NamedTemporaryFile(mode="w",prefix="task-feedback-",dir="/tmp") as f:
+                json.dump(dict(dispatch=a["dispatch"],text="check adjacent case"),f)
+                f.flush()
+                b=self.invoke("diagnose","--resume",SID,"--record",a["record"],"--feedback",f.name,
+                              "--host-run",bad["run"],client=client,checks="unit,external",code=1)
+                self.assertTrue((self.root/"fixed").is_file())
+                self.assertEqual(b["reason"],"missing-gates")
+                c=self.invoke("blocked","--resume",SID,"--record",b["record"],client=client,checks="unit,external",code=2)
+                good=self.call("host","external","--dispatch",c["dispatch"])
+                done=self.invoke("matrix","--host-run",good["run"],"--resume",SID,"--record",c["record"],
+                                 checks="unit,external",client=client)
+                self.assertEqual(done["review"],"ready")
+                self.assertNotIn(bad["run"],done["runs"])
+
+    def test_fresh_feedback_and_review_round(self):
+        self.plan()
+        a=self.invoke("blocked","--review-round","2",checks="unit,external",code=2)
+        with tempfile.NamedTemporaryFile(prefix="task-feedback-",dir="/tmp",mode="w") as out:
+            json.dump(dict(dispatch=a["dispatch"],text="new instruction"),out)
+            out.flush()
+            args=["--resume",SID,"--record",a["record"],"--feedback",out.name,"--review-round","2"]
+            b=self.invoke("matrix",*args)
+            self.assertEqual(b["review"],"ready")
+            self.assertNotIn("new instruction",Path(b["record"]).read_text())
+            self.invoke("matrix","--resume",SID,"--record",b["record"],"--feedback",out.name,code=2)
+            data=self.call("usage",a["dispatch"],b["dispatch"])
+            self.assertEqual(data["by_review"]["2"]["dispatches"],2)
+
     def test_client_usage_origins(self):
         def client_usage(client,**tags):
             (self.base/"usage").write_text(json.dumps(tags))
@@ -245,6 +400,8 @@ raise SystemExit(w['main']())
             self.assertNotIn("secret",Path(row["record"]).read_text())
             return row["dispatch"]
         for client in ("codex","gemini"):
+            if client=="gemini":
+                self.assertIsNone(self.call("usage",client_usage(client))["tokens"])
             for tags in (dict(mode="cumulative",source="same"),dict(cumulative=True),
                          dict(mode="delta",source=None),dict(mode="unknown"),dict(source="same")):
                 with self.subTest(client=client,tags=tags):

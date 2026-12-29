@@ -14,7 +14,7 @@ import tempfile
 import time
 
 CHECKER = Path(__file__).resolve().parents[2]/"task-check/scripts/task-check.py"
-ACTIONS = {"status", "result", "wait", "clean", "cancel", "host", "rebuild", "usage"}
+ACTIONS = {"status", "result", "wait", "clean", "cancel", "host", "rebuild", "usage", "ready", "native-host"}
 ERRORS = (OSError, TypeError, ValueError, KeyError, AttributeError, IndexError,
           RecursionError, RuntimeError, subprocess.SubprocessError)
 
@@ -65,10 +65,12 @@ def current(row):
     ensure(hashlib.sha256(C["config_bytes"]()).hexdigest() == row["manifest"], "config-changed")
 
 
-def compact(row):
-    keys = ("dispatch", "session", "record", "status", "reason", "exit", "blocked_gate",
+def compact(row, *, verified=False):
+    keys = ("dispatch", "session", "record", "status", "reason", "exit", "blocked_gate", "review","review_round",
             "verification", "observed", "request_gate", "version", "runs", "issues", "changed", "proof", "candidates", "stage", "rebuildable")
-    return {k: row[k] for k in keys if k in row}
+    # Even a contended poll can read an older, completed dispatch. Only expose
+    # readiness on the call that actually validated the proof and all runs.
+    return {k: row[k] for k in keys if k in row and (k != "review" or verified)}
 
 
 def rc(row):
@@ -85,6 +87,12 @@ def host_gate(key, gate):
     return fixed
 
 
+def local_gate(key, item):
+    fixed = W["HOST_LOCAL"].get(key)
+    ensure(item["kind"] in ("test", "check") and fixed == item, "host-policy")
+    return fixed
+
+
 def evidence(rid, row, *, transferred=False):
     try:
         item, code = C["query"]("result", rid)
@@ -93,16 +101,97 @@ def evidence(rid, row, *, transferred=False):
         ensure(item["status"] != "stale", "stale")
         ensure(item["status"] in ("failed", "passed"), "invalid-evidence")
         if item.get("host"):
-            fixed = host_gate(item["check"], item["gate"])
+            key = item["check"]
+            if key in row.get("host_only", []):
+                fixed = local_gate(key, C["config"]()[0][key])
+            else:
+                ensure(C["config"]()[0][key]["kind"] == "external")
+                fixed = host_gate(key, item["gate"])
             ensure(fixed["kind"] == item["kind"] and item["environment"]
                    and item["environment"] == C["environment"](fixed), "stale")
         else:
-            ensure(not transferred and item["environment"], "invalid-evidence")
+            ensure(not transferred and item["environment"] and item["check"] not in row.get("host_only", []),
+                   "invalid-evidence")
         return item
     except Invalid:
         raise
     except ERRORS:
         raise Invalid("invalid-evidence") from None
+
+
+def declarations(task):
+    """Only the frozen task may declare conditions. Never execute a marker."""
+    result = {}
+    task_digest(task)
+    gates = C["config"]()[0]
+    for line in (W["ROOT"]/task).read_text(encoding="utf-8").splitlines():
+        if not re.search(r"<!--\s*task-case\b", line, re.I):
+            continue
+        match = re.fullmatch(
+            r"<!-- task-case ([a-zA-Z0-9_-]{1,48}) ([a-z0-9-]+) ((?:MM|TASK)_CASE [\w.:-]{1,96} ok) -->",
+            line.strip(), re.ASCII)
+        ensure(match, "case-plan")
+        key, gate, marker = match.groups()
+        ensure(key not in result and len(result)<128 and gate in gates and gates[gate]["kind"] != "check"
+               and [gate,marker] not in result.values(), "case-plan")
+        result[key] = [gate,marker]
+    return result
+
+
+def validate_cases(plan, data):
+    cases = data.get("cases")
+    fields = {"entry","effect","counterexample","adjacent"}
+    ensure(isinstance(cases,dict) and set(cases)==set(plan), "case-proof")
+    for case in cases.values():
+        ensure(isinstance(case,dict) and set(case)==fields
+               and all(isinstance(v,str) and v.strip() for v in case.values()), "case-proof")
+
+
+def verify_markers(plan, records):
+    for key in {gate for gate, _ in plan.values()}:
+        ensure(key in records and records[key]["kind"]=="test", "missing-gates")
+        item = records[key]
+        expected = {name.encode():0 for gate,name in plan.values() if gate==key}
+        with C["private"](item["log"]) as log:
+            ensure(os.fstat(log.fileno()).st_ino == item["inode"], "invalid-evidence")
+            start = True
+            digest = hashlib.sha256()
+            while chunk := log.readline(65536):
+                digest.update(chunk)
+                marker = chunk.rstrip(b"\r\n")
+                if start and marker in expected:
+                    expected[marker] += 1
+                start = chunk.endswith(b"\n")
+            ensure(digest.hexdigest() == item["digest"], "invalid-evidence")
+        ensure(all(n==1 for n in expected.values()), "missing-case")
+
+
+def sidecar(path, prefix):
+    ensure(re.fullmatch(r"/tmp/task-"+prefix+r"-[a-zA-Z0-9_-]{6,32}(?:\.json)?",path))
+    with C["private"](path) as stream:
+        data = json.loads(stream.read(65537),object_pairs_hook=C["distinct"])
+        ensure(stream.tell() <= 65536 and isinstance(data,dict))
+        return data
+
+
+def ready(task, path, *ids):
+    """Native evidence only. Dispatched results must go through assemble()."""
+    plan = declarations(task)
+    ensure(plan and 0 < len(ids) <= 32, "case-plan")
+    data = sidecar(path,"proof")
+    ensure(set(data)=={"cases"}, "case-proof")
+    validate_cases(plan,data)
+    records = {}
+    for rid in ids:
+        item, code = C["query"]("result",rid)
+        key = item["check"]
+        ensure(not code and item["status"]=="passed" and not item["skip"] and item["environment"]
+               and item["dispatch"] is None and key not in records, "invalid-evidence")
+        if item["host"]:
+            ensure(key in W["NATIVE_HOST"] and item["environment"] == C["environment"](host_gate(key,item["gate"])))
+        records[key]=item
+    verify_markers(plan,records)
+    return dict(review="ready",cases=sorted(plan),runs=list(ids))
 
 
 def check_proof(row):
@@ -123,7 +212,15 @@ def check_proof(row):
             fields = ("case","red","green","regression") if row["issues"][key]["outcome"] == "fixed" else ("basis",)
             item = data["issues"][key]
             ensure(all(isinstance(item[k],str) and item[k].strip() for k in fields))
+        if row.get("cases"):
+            ensure(set(data)=={"dispatch","issues","coverage","cases"}, "case-proof")
+            validate_cases(row["cases"],data)
+            ensure(all(i["outcome"]!="disputed" for i in row["issues"].values()),"disputed")
         row.update(proof=str(path),proof_digest=digest)
+    except Invalid as exc:
+        if str(exc) in ("case-proof", "disputed"):
+            raise
+        raise Invalid("issue-proof") from None
     except ERRORS:
         raise Invalid("issue-proof") from None
 
@@ -163,6 +260,9 @@ def assemble(row, runs, reviewed=()):
     ensure(all(x["status"] == "passed" for x in records.values()), "failed-gate")
     ensure(set(reviewed) == {x["run"] for x in records.values() if x["skip"]}, "review-skip")
     ensure(all(x["source"] == row["source"] for x in records.values()), "stale")
+    if row.get("cases"):
+        verify_markers(row["cases"],records)
+        row["review"]="ready"
     row.pop("candidates",None)
     row.pop("stage",None)
     row.pop("rebuildable",None)
@@ -201,7 +301,7 @@ def finish(row, events, code):
         gate, reason = answer["blocked_gate"], answer["reason"]
         ensure(gate in row["checks"] and reason in W["REASONS"][1:], "format")
         if answer["status"] == "needs_host_check":
-            ensure(C["config"]()[0][gate]["kind"] == "external", "format")
+            ensure(gate in row["host_only"] or C["config"]()[0][gate]["kind"] == "external", "format")
         row.update(status=answer["status"], reason=reason, blocked_gate=gate)
         return
     ensure(answer.get("status") == "done" and set(answer) <= {"dispatch","status","issues","runs","proof"}
@@ -229,23 +329,35 @@ def finish(row, events, code):
 
 def manage(args):
     op, d, *extra = args
+    if op=="ready":
+        return ready(d,*extra),0
     if op == "usage":
         return usage([d, *extra]), 0
-    if op == "host":
-        ensure(len(extra) == 2 and extra[0] == "--dispatch")
-        key, d = d, extra[1]
+    if op in ("host","native-host"):
+        key = d
         lock = os.open(W["ROOT"], os.O_RDONLY)
         try:
             try:
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError:
                 return dict(status="blocked", reason="busy", exit=None), 2
-            row = read(d)
-            current(row)
             checks, prefix = C["config"]()
             item = checks[key]
-            ensure(item["kind"] == "external" and key in row["checks"])
-            fixed = host_gate(key, item["gate"])
+            if op=="native-host":
+                ensure(not extra and key in W["NATIVE_HOST"] and item["kind"]=="external")
+                fixed = host_gate(key,item["gate"])
+                return C["run"](key,item,prefix,host=fixed)
+            ensure(len(extra)==2 and extra[0]=="--dispatch")
+            d = extra[1]
+            row = read(d)
+            current(row)
+            ensure(key in row["checks"])
+            if key in row.get("host_only",[]):
+                ensure(row["status"] == "needs_host_check")
+                fixed = local_gate(key,item)
+            else:
+                ensure(item["kind"]=="external")
+                fixed = host_gate(key,item["gate"])
             if row["status"] == "running":
                 ensure(row["request_gate"] == item["gate"])
                 C["active_dispatch"](d)
@@ -295,7 +407,7 @@ def manage(args):
         if op in ("result","wait") and row["status"] == "done":
             current(row)
             assemble(row, [rid for rid in row["runs"] if rid not in row.get("host_runs",[])], row["skip_reviewed"])
-        return compact(row), 0 if op == "status" else rc(row)
+        return compact(row, verified=op in ("result","wait","rebuild")), 0 if op == "status" else rc(row)
 
 
 def metrics(path, story, reserved):
@@ -357,7 +469,8 @@ def usage(ids):
                                           "reasoning_output_tokens")}
         total = None if None in (counts["input_tokens"],counts["output_tokens"]) else (
             counts["input_tokens"]+counts["output_tokens"])
-        rounds.append(dict(dispatch=r["dispatch"], role="implementer", round=r.get("round",1), tokens=total,
+        rounds.append(dict(dispatch=r["dispatch"], role="implementer", round=r.get("round",1),
+                           review_round=r.get("review_round"), tokens=total,
                            calls=None, wait_ms=None, elapsed_ms=r.get("elapsed_ms"), status=r["status"],
                            gates=len(r.get("runs", [])), **counts))
     story = rows[0]["request"]["task"] if rows else None
@@ -385,7 +498,12 @@ def usage(ids):
         roles[role] = totals(group)
         by_round[role] = {number: totals([entry for entry in group if entry["round"] == number])
                           for number in sorted({entry["round"] for entry in group})}
-    return dict(story=story, rounds=rounds, roles=roles, by_round=by_round, **totals(rounds))
+    reviews = {}
+    for row in rounds:
+        number = row["review_round"] if "dispatch" in row else row["round"]
+        reviews.setdefault(str(number) if number else "unknown",[]).append(row)
+    return dict(story=story, rounds=rounds, roles=roles, by_round=by_round,
+                by_review={k:totals(v) for k,v in reviews.items()}, **totals(rounds))
 
 
 def prepare(a, request):
@@ -393,6 +511,13 @@ def prepare(a, request):
     issues = a.issues.split(",") if a.issues else []
     cfg = C["config"]()[0]
     ensure(len(set(checks)) == len(checks) and set(checks) <= set(cfg))
+    local = a.host_only.split(",") if a.host_only is not None else []
+    ensure(len(set(local))==len(local) and set(local)<=set(checks))
+    for key in local:
+        local_gate(key,cfg[key])
+    ensure(a.review_round is None or 1<=a.review_round<=1000)
+    ensure(a.feedback is None or a.resume)
+    a.note=None
     ensure(len(set(issues)) == len(issues) <= 32
            and all(re.fullmatch(r"[A-Za-z0-9_-]{1,32}", i) for i in issues))
     d = secrets.token_hex(16)
@@ -405,6 +530,7 @@ def prepare(a, request):
         a.host_command = command+" "+d
     row = dict(version=2, round=1, dispatch=d, record=str(file(d)), root=str(W["ROOT"]), project=C["PROJECT"],
                request=request, checks=checks, issue_ids=issues, session=a.resume,
+               cases=declarations(a.task),host_only=local,review_round=a.review_round,
                status="running", reason=None, request_gate=a.request_gate,
                task_version=task_digest(a.task), manifest=hashlib.sha256(C["config_bytes"]()).hexdigest(),
                baseline=C["fingerprint"](), started_ns=time.time_ns())
@@ -414,6 +540,13 @@ def prepare(a, request):
         ensure(old["status"] != "running" and old["request"] == request and old["session"] == a.resume)
         row["parent"] = parent
         row["round"] = old.get("round",1)+1
+        if a.feedback is not None:
+            current(old)
+            feedback = sidecar(a.feedback,"feedback")
+            ensure(set(feedback)=={"dispatch","text"} and feedback["dispatch"]==parent
+                   and isinstance(feedback["text"],str) and feedback["text"].strip()
+                   and len(feedback["text"].encode())<=8192, "invalid-feedback")
+            a.note=feedback["text"]
     if a.host_run:
         ensure(a.resume and old["status"] == "needs_host_check")
         current(old)
@@ -449,7 +582,9 @@ def dispatch(a, request):
                 for fd in (0,1,2):
                     os.dup2(dev.fileno(), fd)
         a.loop = dict(dispatch=d, proof=str(file(d,".proof")), checker=str(CHECKER), checks=row["checks"], issues=row["issue_ids"],
-                      external=[k for k,v in C["config"]()[0].items() if k in row["checks"] and v["kind"]=="external"],
+                      external=row["host_only"]+[k for k,v in C["config"]()[0].items()
+                                                  if k in row["checks"] and v["kind"]=="external"],
+                      host_only=row["host_only"],cases=row["cases"],feedback=a.note,
                       host_result=row.get("host_result"))
         a.cancelled = lambda: os.fstat(lock.fileno()).st_size > 0
         start = time.monotonic()
@@ -475,7 +610,7 @@ def dispatch(a, request):
         store(row)
         if a.start:
             os._exit(rc(row))
-        return compact(row), rc(row)
+        return compact(row, verified=row["status"]=="done"), rc(row)
 
 
 def entry(worker, args=None, request=None):

@@ -239,11 +239,11 @@ def run(key, item, prefix, dispatch=None, reuse=None, host=None):
             require(file.tell() <= 65536 and data["project"] == PROJECT and data["dispatch"] == dispatch
                     and data["version"] == 2 and data["status"] == "running"
                     and data["manifest"] == hashlib.sha256(config_bytes()).hexdigest()
-                    and key in data["checks"])
+                    and key in data["checks"] and key not in data.get("host_only",[]))
         active_dispatch(dispatch)
     original = item
     if host is not None:
-        require(dispatch and item["kind"] == "external" and host["gate"] == item["gate"]
+        require((item["kind"] == "external" or (dispatch and item == host)) and host["gate"] == item["gate"]
                 and host["kind"] in ("test", "check"))
         item = host
     if item["kind"] == "external":
@@ -339,9 +339,12 @@ def query(op, rid):
                     row.update(status="stale", reason="source-changed")
                 else:
                     item = checks[row["check"]]
-                    require(item["gate"] == row["gate"] and
-                            item["kind"] == ("external" if row.get("host") else row["kind"]))
-                    if modern and not row["host"] and environment(item) != row["environment"]:
+                    require(item["gate"] == row["gate"])
+                    if item["kind"] == "external":
+                        require(row.get("host"))
+                    else:
+                        require(item["kind"] == row["kind"])
+                    if modern and item["kind"] != "external" and environment(item) != row["environment"]:
                         row.update(status="stale", reason="environment-changed")
             return report(row)
 

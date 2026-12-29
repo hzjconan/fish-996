@@ -209,3 +209,5 @@ npx skills add hzjconan/fish-996 --skill brainstorm
 原生实施由原实施员自检并交回覆盖表。跨端可并排安装 task-implement 和 task-check，按[新版派发示例](skills/task-implement/references/external-worker.md#推荐使用带派发编号的新版协议)使用 `--checks`、前台或后台运行、按编号等待和核验、同会话续修及可选用量统计。受限验证由授权宿主或客户端单次审批完成。无配套清单时保留旧流程。两端自动测试只使用离线替身。
 
 在本仓根运行 `python3 -I -B tests/test-loop.py`，离线自检两端终态、受限交接和原会话续接。验收表按 ID 给行为反例、同类输入与相邻路径。阻断和必须修均清零后才可通过。按[用量核查](skills/task-implement/references/external-worker.md#可选用量核查)记录获准的角色增量，缺数保持未知。
+
+[送审条件与反馈](skills/task-implement/references/external-worker.md#送审条件)支持在定稿单中绑定子条件和实跑标记、在仓外传本次反馈、原生和跨端分开验真，并按目标复审轮统计。旧单兼容。两道公开合成题见 [入场统计](tests/fixtures/delivery/merge.md) 和 [预约恢复](tests/fixtures/delivery/retry.md)。题目本身不会发起外部调用。先用 tests/test-loop.py 离线核验缺项拒绝、诊断与复测链，再另行授权真实客户端对照。
