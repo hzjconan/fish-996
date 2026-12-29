@@ -1,6 +1,7 @@
 """One foreground implementation turn. Never retain the event stream."""
 import argparse
 import fcntl
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -103,15 +104,27 @@ gates 最多12项。{GATE_HINT}
 受阻 status=blocked，blocked_gate 填受阻固定门禁（未运行的不列入 gates），reason 取 {','.join(REASONS[1:])}，
 等级或模型无法核实填 unknown。禁止回传原始输出、个人信息或令牌。"""
     if getattr(a, "checks", None):
-        prompt = prompt.split("末答只发 JSON")[0] + """
-本轮必须重读最新执行单和本轮全部反馈。每个 checks ID 跑 python3 -I -B <checker> run <ID> --dispatch <dispatch>。
-外部门禁仅按本轮已批准的完整命令申请。host_result 若有请查原日志，成功不重复列入 runs，失败先返工再交接。
-只回 JSON {"dispatch":"本轮编号","status":"done","runs":["运行编号"],"issues":{"R1":{"outcome":"fixed","check":"unit"}}}。
-逐个填写 issues，未指定填 {}。outcome 取 fixed、verified、disputed，check 引用本轮实际验证项。必须写入 TASK_LOOP.proof 指定的已有 0600 私有文件（原地写，不替换 inode），包括初次无事项的情况。
-内容为 JSON {"dispatch":"本轮编号","coverage":"逐验收 ID 列生产路径、实际命令与用例、证据、缺口","issues":{"R1":{"case":"同一用例名","red":"失败命令、断言与退出码","green":"同用例复测命令与结果","regression":"回归命令与结果"}}}。
-每个 fixed 按示例。verified 或 disputed 改填 {"basis":"可复核的依据含路径、行号或实测"}。没有事项填空对象。文件不超过 64 KiB，禁止凭据和原始事件。
-受阻回 {"dispatch":"本轮编号","status":"needs_host_check","blocked_gate":"外部ID","reason":"permission"}，
-其他阻塞 status=blocked，reason 取 """ + ",".join(REASONS[1:]) + "。禁止原始输出。\nTASK_LOOP " + json.dumps(a.loop)
+        loop = a.loop
+        d, checks, ids = loop["dispatch"], loop["checks"], loop["issues"]
+        check = checks[0]
+        gate = next(iter(loop["external"]), check)
+        done = dict(dispatch=d, status="done", runs=["本轮成功 run"],
+                    issues={key:dict(outcome="fixed", check=check) for key in ids})
+        proof = dict(dispatch=d, coverage="逐验收 ID 按实施员协议填验收表",
+                     issues={key:dict(case="同一用例", red="版本、命令、失败断言与退出码",
+                                      green="同断言复测结果", regression="同类与全量结果") for key in ids})
+        blocked = dict(dispatch=d, status="needs_host_check" if loop["external"] else "blocked",
+                       blocked_gate=gate, reason="permission")
+        prompt = prompt.split("末答只发 JSON")[0] + f"""
+重读最新执行单与全部反馈。普通项用 python3 -I -B <checker> run <ID> --dispatch {d}。
+external 仅按本轮获准命令申请，否则交接。查 host_result 日志，失败先返工再交接，已交回的成功项不重复列入 runs（无其余项填 []）。
+以下仅为结构，替换示例为实证。末答仅一个 JSON 对象，最多 8192 字符。
+受阻 {json.dumps(blocked)}。仅待宿主外部项用 needs_host_check，其他用 blocked，填写实际 ID 和原因 {','.join(REASONS[1:])}。
+完成 {json.dumps(done,ensure_ascii=False)}。逐项填实际 check 和 outcome。
+完成前原地写已有 proof 文件（0600、≤64 KiB，不换 inode），初次也必填
+{json.dumps(proof,ensure_ascii=False)}
+fixed 按上例，verified 或 disputed 的证明改填 {{"basis":"可复核依据"}}。禁止凭据与原始事件。
+TASK_LOOP """ + json.dumps(loop)
     common = ["--model", a.model, "--effort", a.effort]
     if a.client == "codex":
         policy = (["--approve-for-me"] if a.request_gate is not None
@@ -128,6 +141,27 @@ gates 最多12项。{GATE_HINT}
             argv += ["--conversation", a.resume]
         argv += ["-p"]
     return [*argv, prompt]
+
+
+def distinct(pairs):
+    data = dict(pairs)
+    require(len(data) == len(pairs))
+    return data
+
+
+def invalid_constant(_):
+    raise ValueError()
+
+
+def parse_answer(text):
+    """Decode one bounded final message. Identity and schema belong to the caller."""
+    require(isinstance(text, str) and len(text) <= 8192)
+    text = text.strip()
+    fence = re.fullmatch(r"```(?:json)?[ \t]*\r?\n(.*?)\r?\n```", text, re.S | re.I)
+    data = json.loads(fence[1] if fence else text, object_pairs_hook=distinct,
+                      parse_constant=invalid_constant)
+    require(isinstance(data, dict))
+    return data
 
 
 class Events:
@@ -198,17 +232,27 @@ class Events:
         if self.complete:
             usage = (e if codex else e["result"]).get("usage")
             if isinstance(usage, dict):
+                # Untagged legacy counters are per turn. Never infer a delta from
+                # a snapshot or retain arbitrary source labels in the record.
+                tagged = {"mode", "source", "cumulative"}.intersection(usage)
+                source = usage.get("source")
+                if tagged and (tagged != {"mode", "source"} or usage["mode"] != "delta"
+                               or not isinstance(source, str)
+                               or not re.fullmatch("[a-zA-Z0-9_-]{1,64}", source)):
+                    return
                 self.usage = {key:n for key,n in usage.items()
                               if key in ("input_tokens", "output_tokens", "cached_input_tokens",
                                          "reasoning_output_tokens") and type(n) is int and 0 <= n <= 10**12}
 
+                if tagged:
+                    self.usage["source_digest"] = hashlib.sha256(source.encode()).hexdigest()
                 for part, total in (("cached_input_tokens","input_tokens"),("reasoning_output_tokens","output_tokens")):
                     if self.usage.get(part,0) > self.usage.get(total,0):
                         self.usage.pop(part,None)
 
     def report(self):
         require(self.complete and isinstance(self.answer, str) and len(self.answer) <= 4096)
-        data = json.loads(self.answer)
+        data = parse_answer(self.answer)
         status, reason = data["status"], data["reason"]
         require(status in ("done", "blocked") and reason in REASONS
                 and (reason == "none") == (status == "done"))
@@ -269,9 +313,9 @@ def consume(proc, events, timeout):
             require(len(pending) < 8*1024*1024)
             for line in lines:
                 if line.strip():
-                    events.accept(json.loads(bytes(line)))
+                    events.accept(json.loads(bytes(line), object_pairs_hook=distinct, parse_constant=invalid_constant))
         if pending.strip():
-            events.accept(json.loads(bytes(pending)))
+            events.accept(json.loads(bytes(pending), object_pairs_hook=distinct, parse_constant=invalid_constant))
     while True:
         if cancel and cancel():
             raise ValueError()

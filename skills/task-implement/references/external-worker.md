@@ -59,9 +59,11 @@ python3 -I -B "$w" "${args[@]}" --resume "$session" --record "$record"
 
 原生实施沿同一执行单、同一实施员、门禁和复审规则。原生宿主没有派发器时用普通 task-check 及下述人工核验，勿编造 dispatch。跨端 `--run` 同步，`--start` 由单次子进程持锁，不起服务。wait 阻塞在本次私有锁，是否能自动唤醒取决于宿主是否支持后台命令完成通知。无此能力直接前台 wait，不循环查 status。cancel 只写对应锁，由持锁进程检查并清理本轮客户端进程组，不向保存的 PID 发信号。取消或超时先向客户端进程组发 TERM，等待主进程退出最多 30 秒，再强杀同组残留。宿主单独执行的 host、已脱组门禁不一定随客户端退出。宿主强杀、父进程提前退出或进程脱组时须人工核实残留。异常失锁时可通过 status 标记 interrupted。status 只给状态，wait/result 再验当前证据。结束后逐项 task-check clean，再按从新到旧顺序 `python3 -I -B "$w" clean "$d"`，保留尚需续接或复核的父轮记录。
 
-实施员每轮重读执行单、裁决与原文，调用 `python3 -I -B "$checker" run unit --dispatch "$d"` 等固定入口。在私有日志或获准的单独文档中按验收 ID 对照生产路径、实跑用例和命令、证据与缺口，禁止修改运行中的执行单。末答只交当轮编号、run 列表和逐项结论，如 `{"status":"done","dispatch":"…","runs":["…","…"],"issues":{"R1":{"outcome":"fixed","check":"unit"},"R2":{"outcome":"verified","check":"diff"}}}`。异议用 disputed，需附有可核实的独立依据，留主会话裁决。无代码变更也须交本轮验证。done 仅表示自动核验通过。主会话仍核对真实收集、跳过和异议，独立审查不得省略。
+实施员每轮重读执行单、裁决与原文，调用 `python3 -I -B "$checker" run unit --dispatch "$d"` 等固定入口。在私有日志或获准的单独文档中按实施员协议逐验收 ID 对照生产路径、行为反例、同类输入与相邻路径、实跑用例和命令、计数/跳过/退出码、证据与缺口，禁止修改运行中的执行单。末答只交当轮编号、run 列表和逐项结论，如 `{"status":"done","dispatch":"…","runs":["…","…"],"issues":{"R1":{"outcome":"fixed","check":"unit"},"R2":{"outcome":"verified","check":"diff"}}}`。异议用 disputed，需附有可核实的独立依据，留主会话裁决。无代码变更也须交本轮验证。done 仅表示自动核验通过。主会话仍核对真实收集、跳过和异议，独立审查不得省略。
 
-错误码用 wrong-dispatch、task-changed、config-changed、issues、invalid-evidence、stale、failed-gate、missing-gates、review-skip、client-identity、format、client、timeout 等区分。已核实客户端身份和事项、只是漏交运行编号，或无事项且末答 JSON 损坏时，可用 `python3 -I -B "$w" rebuild "$d" "$unit_run" "$diff_run"` 重整同一快照、同轮已有记录，不重开 CLI。发现跳过，人工逐项核实原因和定稿豁免后才可在末尾加 `--review-skip "$unit_run"`（列全有跳过的编号）。不重用缺证、漏项、失败或过期结果。缺少原始编号时须由原实施员复测。
+在 fish-996 仓根用 `python3 -I -B tests/test-loop.py` 离线自检两端真实事件处理、末答解析、proof、宿主交接与续接。只使用合成客户端。末答为单个 JSON 对象（最多 8192 字符，可整段套一层 JSON 围栏），禁止夹叙、重复键或拼接。format 的 stage 区分 event（事件结构）、terminal（流未结束或末答类型、长度）、parse（单对象解析）、fields（回包字段）。按 dispatch 查 status，只有 rebuildable 才考虑手工重整，其余核查错误后原会话续接。候选不能代替证据。
+
+错误码用 wrong-dispatch、task-changed、config-changed、issues、invalid-evidence、stale、failed-gate、missing-gates、review-skip、client-identity、format、client、timeout 等区分。已核实客户端身份和事项、只是漏交运行编号，或无事项且仅收到无法解析的单个裸标记（1–128 位英文字母、数字、下划线或连字符）时，可用 `python3 -I -B "$w" rebuild "$d" "$unit_run" "$diff_run"` 重整同一快照、同轮已有记录，不重开 CLI。发现跳过，人工逐项核实原因和定稿豁免后才可在末尾加 `--review-skip "$unit_run"`（列全有跳过的编号）。漏交 runs 键或空列表仍须核实本轮事项与 proof。重复键、夹叙、拼接、污染围栏及可能包含派发信息的残片不允许重整。不重用缺证、漏项、失败或过期结果。缺少原始编号时须由原实施员复测。
 
 ### 两条受限验证路径
 
@@ -90,17 +92,33 @@ python3 -I -B "$w" "${args[@]}" --request-gate integration
 python3 -I -B "$w" "${args[@]}" --request-gate integration --run
 ```
 
+每个 HOST_COMMANDS 命令中的 ID 与其 gate 须互相匹配，派发、宿主执行与回验均核对。仅宿主映射可省略该命令，其 ID 和 gate 均不得挪用已登记的命令。宿主按仓串行。blocked/busy（退出 2）表示未启动、未占用本派发该 ID。先核实锁已释放、当前版本和授权，再人工决定是否重发。已启动含失败均不可重放。红测需宿主时先只交测试，锁定未修版本。宿主逐项核对权限、映射和版本，失败也经 --host-run 交回原实施员查私有日志和断言，确认有效红测后才改生产，另行申请绿测及完整回归。禁止自动重试或继承审批。
+
 客户端只直接申请本轮列出的完整 host 命令。审批由客户端提供，脚本不提权、不自动审批。一次派发每个外部 ID 仅执行一次，失败或拒绝后续接原会话重新申请。宿主路径仅在 needs_host_check 后接受本轮清单内的外部项，逐条显式授权执行；返回实际失败与受限阻塞分开。重新改动源码须重新跑完整门禁。跨用户、环境不同、父记录已清理或无法证明身份时不放行。
 
 ### 可选用量核查
 
-`python3 -I -B "$w" usage "$d1" "$d2" --metrics /tmp/task-usage-XXXXXXXX.jsonl` 只读显式选定的同 Story 派发与可选导出。二者可单用。导出由宿主提供，限当前用户独占 0600 常规文件、256 KiB、最多 256 个不同事件。只用逐次增量，杜绝累计快照、同一调用多编号及原始对话。例行格式如下。
+`python3 -I -B "$w" usage "$d1" "$d2" --metrics /tmp/task-usage-XXXXXXXX.jsonl` 只读显式选定的同 Story 派发与可选导出。二者可单用。导出由宿主提供，限当前用户独占 0600 常规文件、256 KiB、最多 256 个不同事件。只用逐次增量，杜绝累计快照、同一调用多编号及原始对话。
 
-```json
-{"event":"token_usage_record","id":"review2","story":"brief.md","role":"reviewer","round":2,"input_tokens":12,"cached_input_tokens":3,"output_tokens":7,"reasoning_output_tokens":2,"calls":1,"wait_ms":400,"gates":1}
+宿主在每次角色交回时，按 Story、角色和轮次登记获准的本次增量，给独立计数区间分配稳定 source，重传沿用同一 id 和 source。旧事件省略 mode 和 source 时视为增量、以 id 作来源。相同 id 内容冲突、同一来源换编号或非 delta 模式均拒绝。若只有累计快照，仅在同一计数器、相邻边界可核实且未重置时先取差；其余计数留 null。禁止从私人日志提取历史。未声明的重复来源无法自动识别，导出前由宿主核对。
+
+下例为合成数据。先按实际授权替换四条增量，跨端有派发时删去 implementer 行，改在 usage 后逐个列派发编号。退出前按追溯要求清理该文件。
+
+```bash
+umask 077
+metrics=$(python3 -I -B -c 'import tempfile; print(tempfile.NamedTemporaryFile(dir="/tmp",prefix="task-usage-",suffix=".jsonl",delete=False).name)') || exit 1
+cat > "$metrics" <<'EOF'
+{"event":"token_usage_record","story":"brief.md","id":"d1","role":"designer","round":1,"mode":"delta","source":"part1","input_tokens":9,"output_tokens":2}
+{"event":"token_usage_record","story":"brief.md","id":"c1","role":"coordinator","round":1,"input_tokens":7,"output_tokens":1,"calls":1}
+{"event":"token_usage_record","story":"brief.md","id":"i1","role":"implementer","round":1,"input_tokens":12,"cached_input_tokens":3,"output_tokens":7,"reasoning_output_tokens":2,"elapsed_ms":600}
+{"event":"token_usage_record","story":"brief.md","id":"r2","role":"reviewer","round":2,"input_tokens":null,"output_tokens":4,"wait_ms":400}
+EOF
+python3 -I -B "$w" usage --metrics "$metrics"
 ```
 
-角色 coordinator、reviewer、implementer。选择派发记录后禁止重复导入实施员。按派发编号、事件 id 分别去重，后者冲突拒绝。tokens 只加输入输出，缓存及推理是子集。等待时长由宿主显式提供，elapsed_ms 是客户端整轮墙钟时间。调度记录没有调用数、等待或轮询实测时留空，不拿派发次数折算调用。dispatches 和 blocked 仅统计选中派发及其中受阻的次数。gates 加总选中派发通过组装的门禁和显式导入的各次门禁数。roles 按角色、by_round 按角色及轮次小计，派发从 1 开始按续接链递增，导入按 round 分组。同组任一条指标缺数则该组对应小计未知。未知值用 null，不推算成本或节省。
+只汇总所列事件。客户端旧式无标记计数按单轮增量兼容。带标记时须同时有 mode=delta 与有效 source（1–64 位英文字母、数字、下划线或连字符），只保留来源摘要。明确累计或标记不全的计数记未知。不同派发或导出重复使用同一来源（含派发编号）时拒绝。示例设计 11、协调 8、实施 19，复审及总 tokens 未知。elapsed_ms 合计是已记录区间之和，重叠时不能当作端到端耗时。calls 和计费以实际来源为准，令牌数不能替代账单。
+
+角色 designer、coordinator、reviewer、implementer。选择派发记录后禁止重复导入实施员。按派发编号、事件 id 分别去重，后者冲突拒绝。tokens 只加输入输出，缓存及推理是子集。等待时长由宿主显式提供，elapsed_ms 是客户端整轮墙钟时间。调度记录没有调用数、等待或轮询实测时留空，不拿派发次数折算调用。dispatches 和 blocked 仅统计选中派发及其中受阻的次数。gates 加总选中派发通过组装的门禁和显式导入的各次门禁数。roles 按角色、by_round 按角色及轮次小计，派发从 1 开始按续接链递增，导入按 round 分组。同组任一条指标缺数则该组对应小计未知。未知值用 null，不推算成本或节省。
 
 ### 新版覆盖表和返工证据
 
@@ -109,9 +127,9 @@ python3 -I -B "$w" "${args[@]}" --request-gate integration --run
 ```json
 {
   "dispatch":"本轮编号",
-  "coverage":"A1 | 生产入口及结果 | 实跑测试和命令 | 计数、跳过、退出码、run | 缺口",
+  "coverage":"A1 | 生产入口及结果 | 行为反例 | 同类输入与相邻路径 | 实跑测试和命令 | 计数、跳过、退出码、run | 缺口",
   "issues":{
-    "R1":{"case":"用例名","red":"修前命令、失败断言及退出码","green":"修后同用例命令和结果","regression":"回归命令及证据"},
+    "R1":{"case":"用例名","red":"未修版本及差异、修前命令、失败断言及退出码","green":"修后同用例命令和结果","regression":"回归命令及证据"},
     "R2":{"basis":"核实或异议的文件、行号、规范或实测依据"}
   }
 }

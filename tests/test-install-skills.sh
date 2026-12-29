@@ -328,6 +328,26 @@ for skill in $expected_list; do
 done
 pass "Local Markdown links resolve in standalone skill copies"
 
+# Role-specific instructions must travel with each independent copy.
+for pair in task-handoff/handoff-template task-implement/implementer-protocol task-review-loop/reviewer-protocol; do
+  skill=${pair%/*}
+  protocol="$TMP_ROOT/t13/$skill/$skill/references/${pair#*/}.md"
+  for term in 行为反例 相邻路径; do
+    grep -Fq "$term" "$protocol" || fail "T13: missing $term in $pair"
+  done
+done
+grep -Fq '必须修' "$SNIPPET_MD" || fail "T13: incomplete review rule"
+designer="$TMP_ROOT/t13/task-handoff/task-handoff/references/handoff-template.md"
+external="$TMP_ROOT/t13/task-implement/task-implement/references/external-worker.md"
+for term in '约束与授权范围' '未结编号与原文位置' '增量计数' 'designer'; do
+  grep -Fq "$term" "$designer" || fail "T13: missing designer handoff $term"
+done
+for term in '行为反例' '同类输入' '相邻路径'; do
+  grep '"coverage":' "$external" | grep -Fq "$term" || fail "T13: missing coverage $term"
+done
+grep '"red":' "$external" | grep -Fq '未修版本' || fail "T13: missing red baseline"
+pass "Standalone protocols carry the acceptance matrix and managed review rule"
+
 # 14. The first section must be available locally before any reference lookup.
 for skill in $task_skills; do
   awk '/^## / { section++ } section == 1' \

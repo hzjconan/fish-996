@@ -108,6 +108,17 @@ class Worker(unittest.TestCase):
         self.assertEqual(args.exists(), run)
         return result
 
+    def test_one_bounded_object(self):
+        import runpy
+        self.install("copy")
+        parse = runpy.run_path(str(self.worker))["parse_answer"]
+        for value in ('{"a":1}', '```json\r\n{"a":1}\r\n```'):
+            self.assertEqual(parse(value), {"a":1})
+        for value in (None, 0, "[]", "null", "a {}", "{} {}", "{}"+" "*8191,
+                      '{"a":{"id":1,"id":2}}', '{"a":NaN}', '```json\n{}\n``` text'):
+            with self.subTest(value=str(value)[:32]), self.assertRaises(ValueError):
+                parse(value)
+
     def test_installed_contract(self):
         self.install("copy")
         for file in (self.project/"AGENTS.md", self.skill/"SKILL.md"):

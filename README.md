@@ -118,7 +118,7 @@ python3 -I -B .agents/skills/task-implement/scripts/codex-effort.py
 
 - 起草时，实际写单的一方读取[设计协议与模板](./skills/task-handoff/references/handoff-template.md)。确认推荐项且正文已无条件分支时，主会话只更新执行单顶部。
 - 主会话直接实施时跳过派发规则和隔离实施员协议。仅派实施员时主会话读[派发规则](./skills/task-implement/references/isolation.md)，实施员只读自己的协议。
-- 轻量复审只需[审查协议](./skills/task-review-loop/references/reviewer-protocol.md)。标准档另读清单开头的步骤，按需查相关技术栈。续审复用未变证据，每轮仍核验快照与真实增量。
+- 轻量复审只需[审查协议](./skills/task-review-loop/references/reviewer-protocol.md)。标准档另读清单开头的步骤，按需查相关技术栈。仅快照可靠、前证完整且低风险变化封闭时续审复用未变证据，每轮仍核验快照与真实增量。
 
 ### 复审前后的 Git 状态核验
 
@@ -207,3 +207,5 @@ npx skills add hzjconan/fish-996 --skill brainstorm
 ### 实施、验证与返工
 
 原生实施由原实施员自检并交回覆盖表。跨端可并排安装 task-implement 和 task-check，按[新版派发示例](skills/task-implement/references/external-worker.md#推荐使用带派发编号的新版协议)使用 `--checks`、前台或后台运行、按编号等待和核验、同会话续修及可选用量统计。受限验证由授权宿主或客户端单次审批完成。无配套清单时保留旧流程。两端自动测试只使用离线替身。
+
+在本仓根运行 `python3 -I -B tests/test-loop.py`，离线自检两端终态、受限交接和原会话续接。验收表按 ID 给行为反例、同类输入与相邻路径。阻断和必须修均清零后才可通过。按[用量核查](skills/task-implement/references/external-worker.md#可选用量核查)记录获准的角色增量，缺数保持未知。

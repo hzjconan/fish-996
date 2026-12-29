@@ -67,12 +67,22 @@ def current(row):
 
 def compact(row):
     keys = ("dispatch", "session", "record", "status", "reason", "exit", "blocked_gate",
-            "verification", "observed", "request_gate", "version", "runs", "issues", "changed", "proof", "candidates")
+            "verification", "observed", "request_gate", "version", "runs", "issues", "changed", "proof", "candidates", "stage", "rebuildable")
     return {k: row[k] for k in keys if k in row}
 
 
 def rc(row):
     return {"done":0, "needs_host_check":2, "blocked":2, "error":1, "running":0}[row["status"]]
+
+
+def host_gate(key, gate):
+    """Bind both directions of each registered command; host-only gates need no CLI."""
+    fixed = W["HOST_GATES"][gate]
+    ensure(fixed["gate"] == gate and fixed["kind"] in ("test","check"))
+    suffix = " host "+key+" --dispatch"
+    for name, command in W["HOST_COMMANDS"].items():
+        ensure((name == gate) == command.endswith(suffix))
+    return fixed
 
 
 def evidence(rid, row, *, transferred=False):
@@ -83,7 +93,7 @@ def evidence(rid, row, *, transferred=False):
         ensure(item["status"] != "stale", "stale")
         ensure(item["status"] in ("failed", "passed"), "invalid-evidence")
         if item.get("host"):
-            fixed = W["HOST_GATES"][item["gate"]]
+            fixed = host_gate(item["check"], item["gate"])
             ensure(fixed["kind"] == item["kind"] and item["environment"]
                    and item["environment"] == C["environment"](fixed), "stale")
         else:
@@ -154,6 +164,8 @@ def assemble(row, runs, reviewed=()):
     ensure(set(reviewed) == {x["run"] for x in records.values() if x["skip"]}, "review-skip")
     ensure(all(x["source"] == row["source"] for x in records.values()), "stale")
     row.pop("candidates",None)
+    row.pop("stage",None)
+    row.pop("rebuildable",None)
     row.update(status="done", reason="none", runs=[x["run"] for x in records.values()],
                evidence=[dict(x["evidence"], run=x["run"], check=x["check"]) for x in records.values()],
                skip_reviewed=list(reviewed))
@@ -161,6 +173,7 @@ def assemble(row, runs, reviewed=()):
 
 def finish(row, events, code):
     ensure(code == 0, "client")
+    row["stage"] = "terminal"
     ensure(events.complete and isinstance(events.answer, str) and len(events.answer) <= 8192, "format")
     ensure({"model","effort"} <= events.observed or "effort-from-model" in events.observed,
            "client-identity")
@@ -168,23 +181,34 @@ def finish(row, events, code):
     current(row)
     row["source"] = C["fingerprint"]()
     row["changed"] = row["source"] != row["baseline"]
+    row["stage"] = "parse"
     try:
-        answer = json.loads(events.answer, object_pairs_hook=C["distinct"])
-    except json.JSONDecodeError:
+        answer = W["parse_answer"](events.answer)
+    except (ValueError, RecursionError) as exc:
         collect_candidates(row)
-        if not row["issue_ids"]:
+        # Legacy recovery is only for an unstructured damaged reply.
+        # An object, fence or fragment can assert a conflicting dispatch.
+        if (not row["issue_ids"] and isinstance(exc, json.JSONDecodeError)
+                and re.fullmatch(r"[A-Za-z0-9_-]{1,128}", events.answer.strip())):
             check_proof(row)
             row["rebuildable"] = True
         raise Invalid("format") from None
+    row["stage"] = "fields"
+    ensure(isinstance(answer.get("dispatch"), str), "format")
     ensure(answer["dispatch"] == row["dispatch"], "wrong-dispatch")
-    if answer["status"] in ("needs_host_check", "blocked"):
+    if answer.get("status") in ("needs_host_check", "blocked"):
+        ensure(set(answer) == {"dispatch","status","blocked_gate","reason"}, "format")
         gate, reason = answer["blocked_gate"], answer["reason"]
         ensure(gate in row["checks"] and reason in W["REASONS"][1:], "format")
         if answer["status"] == "needs_host_check":
             ensure(C["config"]()[0][gate]["kind"] == "external", "format")
         row.update(status=answer["status"], reason=reason, blocked_gate=gate)
         return
-    ensure(answer["status"] == "done", "format")
+    ensure(answer.get("status") == "done" and set(answer) <= {"dispatch","status","issues","runs","proof"}
+           and answer.get("proof", str(file(row["dispatch"],".proof"))) == str(file(row["dispatch"],".proof"))
+           and isinstance(answer.get("runs", []), list) and len(answer.get("runs", [])) <= 32
+           and all(isinstance(rid,str) and re.fullmatch("[a-f0-9]{16}",rid)
+                   for rid in answer.get("runs", [])), "format")
     issues = answer.get("issues", {})
     ensure(isinstance(issues, dict) and set(issues) == set(row["issue_ids"]), "issues")
     for issue in issues.values():
@@ -195,6 +219,7 @@ def finish(row, events, code):
     check_proof(row)
     row["rebuildable"] = True
     try:
+        ensure("runs" in answer, "format")
         assemble(row, answer["runs"])
     except ERRORS:
         collect_candidates(row)
@@ -209,24 +234,27 @@ def manage(args):
     if op == "host":
         ensure(len(extra) == 2 and extra[0] == "--dispatch")
         key, d = d, extra[1]
-        row = read(d)
-        current(row)
-        checks, prefix = C["config"]()
-        item = checks[key]
-        ensure(item["kind"] == "external" and key in row["checks"])
-        ensure((row["status"] == "needs_host_check"
-                and C["fingerprint"]() == row["source"]) or
-               (row["status"] == "running" and row["request_gate"] == item["gate"]))
-        ensure(item["gate"] in W["HOST_GATES"])
-        with C["private"](file(d,".host-"+key), os.O_CREAT | os.O_EXCL | os.O_RDWR):
-            lock = os.open(W["ROOT"], os.O_RDONLY)
+        lock = os.open(W["ROOT"], os.O_RDONLY)
+        try:
             try:
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                if row["status"] == "running":
-                    C["active_dispatch"](d)
-                return C["run"](key, item, prefix, d, host=W["HOST_GATES"][item["gate"]])
-            finally:
-                os.close(lock)
+            except BlockingIOError:
+                return dict(status="blocked", reason="busy", exit=None), 2
+            row = read(d)
+            current(row)
+            checks, prefix = C["config"]()
+            item = checks[key]
+            ensure(item["kind"] == "external" and key in row["checks"])
+            fixed = host_gate(key, item["gate"])
+            if row["status"] == "running":
+                ensure(row["request_gate"] == item["gate"])
+                C["active_dispatch"](d)
+            else:
+                ensure(row["status"] == "needs_host_check" and C["fingerprint"]() == row["source"])
+            with C["private"](file(d,".host-"+key), os.O_CREAT | os.O_EXCL | os.O_RDWR):
+                return C["run"](key, item, prefix, d, host=fixed)
+        finally:
+            os.close(lock)
     ensure(not extra or op == "rebuild")
     row = read(d)
     with C["private"](file(d, ".lock"), os.O_RDWR) as lock:
@@ -270,10 +298,13 @@ def manage(args):
         return compact(row), 0 if op == "status" else rc(row)
 
 
-def metrics(path, story):
+def metrics(path, story, reserved):
     # Explicit minimal export, never read raw conversation history or configs.
     ensure(re.fullmatch(r"/tmp/task-usage-[A-Za-z0-9_-]{6,32}\.jsonl",path))
-    seen = {}
+    seen, sources = {}, {}
+    counters = ("input_tokens","output_tokens","cached_input_tokens","reasoning_output_tokens",
+                "calls","wait_ms","elapsed_ms","gates")
+    fields = {"story","event","id","role","round","mode","source",*counters}
     with C["private"](path) as stream:
         ensure(os.fstat(stream.fileno()).st_size <= 262144)
         for line in stream:
@@ -282,23 +313,28 @@ def metrics(path, story):
                 story = data["story"]
                 ensure(re.fullmatch(W["TASK"],story))
             ensure(data["event"] == "token_usage_record" and data["story"] == story)
-            ensure(data["role"] in ("reviewer","coordinator","implementer")
+            ensure(set(data) <= fields and data.get("mode","delta") == "delta")
+            ensure(data["role"] in ("designer","reviewer","coordinator","implementer")
                    and type(data["round"]) is int and 1 <= data["round"] <= 1000)
             ensure(re.fullmatch("[a-zA-Z0-9_-]{1,64}",data["id"]))
             event = dict(role=data["role"],round=data["round"])
-            for k in ("input_tokens","output_tokens","cached_input_tokens","reasoning_output_tokens",
-                      "calls","wait_ms","gates"):
+            for k in counters:
                 n = data.get(k)
                 ensure(n is None or type(n) is int and 0 <= n <= 10**12)
                 event[k] = n
             for part,total in (("cached_input_tokens","input_tokens"),("reasoning_output_tokens","output_tokens")):
                 ensure(event[part] is None or event[total] is None or event[part] <= event[total])
             key = data["id"]
-            ensure(key not in seen or seen[key] == event)
-            seen[key] = event
+            source = data.get("source", key)
+            ensure(re.fullmatch("[a-zA-Z0-9_-]{1,64}", source))
+            ensure(hashlib.sha256(source.encode()).hexdigest() not in reserved)
+            ensure(source not in sources or sources[source] == key)
+            ensure(key not in seen or seen[key] == (source,event))
+            sources[source] = key
+            seen[key] = source,event
             ensure(len(seen) <= 256)
     ensure(seen)
-    return story, list(seen.values())
+    return story, [event for _,event in seen.values()]
 
 
 def usage(ids):
@@ -310,8 +346,13 @@ def usage(ids):
     rows = [read(d) for d in dict.fromkeys(ids)]
     ensure(len({x["request"]["task"] for x in rows}) <= 1)
     rounds = []
+    reserved = {hashlib.sha256(r["dispatch"].encode()).hexdigest() for r in rows}
     for r in rows:
         data = r.get("usage") or {}
+        if "source_digest" in data:
+            digest = data["source_digest"]
+            ensure(digest not in reserved or digest == hashlib.sha256(r["dispatch"].encode()).hexdigest())
+            reserved.add(digest)
         counts = {k: data.get(k) for k in ("input_tokens","output_tokens","cached_input_tokens",
                                           "reasoning_output_tokens")}
         total = None if None in (counts["input_tokens"],counts["output_tokens"]) else (
@@ -321,7 +362,7 @@ def usage(ids):
                            gates=len(r.get("runs", [])), **counts))
     story = rows[0]["request"]["task"] if rows else None
     if path:
-        story, events = metrics(path, story)
+        story, events = metrics(path, story, reserved)
         for event in events:
             ensure(not rows or event["role"] != "implementer")
             event["tokens"] = None if None in (event["input_tokens"], event["output_tokens"]) else (
@@ -330,7 +371,7 @@ def usage(ids):
     def totals(items):
         sums = {}
         for key in ("tokens","input_tokens","output_tokens","cached_input_tokens",
-                    "reasoning_output_tokens","gates","calls","wait_ms"):
+                    "reasoning_output_tokens","gates","calls","wait_ms","elapsed_ms"):
             values = [item.get(key) for item in items]
             sums[key] = None if None in values else sum(values)
         sums["dispatches"] = sum("dispatch" in item for item in items)
@@ -359,8 +400,8 @@ def prepare(a, request):
     if a.request_gate:
         matches = [k for k in checks if cfg[k]["gate"] == a.request_gate and cfg[k]["kind"] == "external"]
         ensure(len(matches) == 1 and a.request_gate in W["HOST_GATES"])
+        host_gate(matches[0], a.request_gate)
         command = W["HOST_COMMANDS"][a.request_gate]
-        ensure(command.endswith(" host "+matches[0]+" --dispatch"))
         a.host_command = command+" "+d
     row = dict(version=2, round=1, dispatch=d, record=str(file(d)), root=str(W["ROOT"]), project=C["PROJECT"],
                request=request, checks=checks, issue_ids=issues, session=a.resume,
@@ -408,6 +449,7 @@ def dispatch(a, request):
                 for fd in (0,1,2):
                     os.dup2(dev.fileno(), fd)
         a.loop = dict(dispatch=d, proof=str(file(d,".proof")), checker=str(CHECKER), checks=row["checks"], issues=row["issue_ids"],
+                      external=[k for k,v in C["config"]()[0].items() if k in row["checks"] and v["kind"]=="external"],
                       host_result=row.get("host_result"))
         a.cancelled = lambda: os.fstat(lock.fileno()).st_size > 0
         start = time.monotonic()
@@ -425,6 +467,10 @@ def dispatch(a, request):
         except ERRORS as exc:
             row.update(status="error", reason=("cancelled" if a.cancelled() else
                        "launch" if isinstance(exc,OSError) else events.failure or "format"))
+        if row["reason"] == "format":
+            row.setdefault("stage", "event")
+        else:
+            row.pop("stage", None)
         row.update(session=events.sid, usage=events.usage, elapsed_ms=round((time.monotonic()-start)*1000))
         store(row)
         if a.start:

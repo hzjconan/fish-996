@@ -40,7 +40,11 @@ if mode=="mismatch":
     if codex: send(type="turn.completed",model="wrong")
     else: send(event="result",result=dict(status="SUCCESS",conversation_id=sid,model="wrong"))
     sys.exit()
-if mode=="blocked":
+if mode=="unterminated": sys.exit()
+if mode=="failed-transfer":
+    result=contract["host_result"][0]
+    assert result["status"]=="failed" and result["exit"]==4 and P(result["log"]).is_file()
+if mode in ("blocked","failed-transfer"):
     answer=dict(status="needs_host_check",blocked_gate="external",reason="permission",dispatch=d)
 else:
     runs=[]
@@ -80,11 +84,29 @@ else:
     if mode=="omit": answer["issues"]={}
     if mode=="round": answer["dispatch"]="a"*32
 reply="secret" if mode=="format" else json.dumps(answer)
+if mode=="fenced": reply="\n```json\n"+reply+"\n```\n"
+if mode=="omit-bad-proof": P(contract["proof"]).write_text("{}")
+if mode=="omit-bad-issues": answer["issues"]={}
+if mode in ("omit-runs","omit-bad-proof","omit-bad-issues"): reply=json.dumps({k:v for k,v in answer.items() if k!="runs"})
+if mode=="wrong-pair": reply=json.dumps(dict(answer,dispatch="b"*32))*2
+if mode=="wrong-tail": reply=json.dumps(dict(answer,dispatch="b"*32))+" secret"
+if mode=="polluted": reply="```json\n"+reply+"\n``` secret"
+if mode=="fenced-pair": reply="```json\n"+reply+reply+"\n```"
+if mode=="narrative": reply="secret "+reply
+if mode=="multiple": reply+=reply
+if mode=="duplicate": reply='{"status":"secret",'+reply[1:]
+if mode=="fields": reply=json.dumps(dict(dispatch=d,status="done"))
+if mode=="type": reply=json.dumps(dict(answer,runs="secret"))
+if mode=="event-duplicate":
+    print('{"type":"secret","type":"other","event":"secret","event":"other"}')
+usage=dict(input_tokens=10,cached_input_tokens=14 if mode=="bad-usage" else 4,output_tokens=6,reasoning_output_tokens=9 if mode=="bad-usage" else 2)
+if mode.startswith("usage-"):
+    usage.update(json.loads(P("../usage").read_text()))
 if codex:
     send(type="item.completed",item=dict(type="agent_message",text=reply))
-    send(type="turn.completed",usage=dict(input_tokens=10,cached_input_tokens=14 if mode=="bad-usage" else 4,output_tokens=6,reasoning_output_tokens=9 if mode=="bad-usage" else 2))
+    send(type="turn.completed",usage=usage)
 else:
-    send(event="result",result=dict(status="SUCCESS",conversation_id=sid,response=reply))
+    send(event="result",result=dict(status="SUCCESS",conversation_id=sid,response=reply,usage=usage if mode.startswith("usage-") else None))
 '''
 
 
@@ -179,6 +201,140 @@ raise SystemExit(w['main']())
         (self.base/"mode").write_text(mode)
         return self.call(client,"--model","sample","--effort","medium","--task","brief.md",
                          "--checks",checks,"--issues",issues,action,*extra,code=code)
+
+    def test_host_binding(self):
+        config=json.loads(self.cfg.read_text())
+        self.tool.write_text("from pathlib import Path\nPath('../launched').touch()\nprint('TASK_CHECK count=1 skip=0')")
+        for key,gate in (("alias","integration"),("external","build")):
+            with self.subTest(key=key):
+                config["checks"][key]=dict(kind="external",gate=gate)
+                self.cfg.write_text(json.dumps(config))
+                a=self.invoke("blocked",checks="external,alias",code=2)
+                self.call("host",key,"--dispatch",a["dispatch"],code=2)
+                self.assertFalse(Path(a["record"]+".host-"+key).exists())
+                self.assertFalse((self.base/"launched").exists())
+
+    def test_rebuild_rejects_contaminated_reply(self):
+        for mode in ("multiple","wrong-pair","wrong-tail","polluted","fenced-pair","narrative","duplicate"):
+            with self.subTest(mode=mode):
+                row=self.invoke(mode,issues="",code=1)
+                self.assertEqual(row["stage"],"parse")
+                self.call("rebuild",row["dispatch"],row["candidates"][0],code=2)
+                self.assertFalse(row.get("rebuildable"))
+
+    def test_rebuild_missing_key(self):
+        for mode in ("omit-runs","missing"):
+            for issues in ("","R1"):
+                with self.subTest(mode=mode,issues=issues):
+                    row=self.invoke(mode,issues=issues,code=1)
+                    self.assertTrue(row.get("rebuildable"))
+                    self.assertEqual(row["reason"],"format" if mode=="omit-runs" else "missing-gates")
+                    self.assertEqual(self.call("rebuild",row["dispatch"],row["candidates"][0])["status"],"done")
+
+        for mode,reason in (("omit-bad-proof","issue-proof"),("omit-bad-issues","issues")):
+            with self.subTest(mode=mode):
+                row=self.invoke(mode,code=1)
+                self.assertEqual(row["reason"],reason)
+                self.assertFalse(row.get("rebuildable"))
+                self.call("rebuild",row["dispatch"],(self.base/"old").read_text(),code=2)
+
+    def test_client_usage_origins(self):
+        def client_usage(client,**tags):
+            (self.base/"usage").write_text(json.dumps(tags))
+            row=self.invoke("usage-sample",client=client)
+            self.assertNotIn("secret",Path(row["record"]).read_text())
+            return row["dispatch"]
+        for client in ("codex","gemini"):
+            for tags in (dict(mode="cumulative",source="same"),dict(cumulative=True),
+                         dict(mode="delta",source=None),dict(mode="unknown"),dict(source="same")):
+                with self.subTest(client=client,tags=tags):
+                    a=client_usage(client,**tags)
+                    self.assertIsNone(self.call("usage",a)["tokens"])
+        cumulative=[client_usage(c,mode="cumulative",source="same") for c in ("codex","gemini")]
+        self.assertIsNone(self.call("usage",*cumulative)["tokens"])
+        a,b=[client_usage(c,mode="delta",source="secret") for c in ("codex","gemini")]
+        self.assertEqual(self.call("usage",a,a)["tokens"],16)
+        with self.subTest(case="two clients"):
+            self.call("usage",a,b,code=2)
+        with tempfile.NamedTemporaryFile(prefix="task-usage-",suffix=".jsonl",dir="/tmp",delete=False) as stream:
+            path=Path(stream.name)
+        self.addCleanup(path.unlink)
+        for source in ("secret",a,"other"):
+            with self.subTest(case="metrics",source=source):
+                data=dict(story="brief.md",role="designer",round=1,event="token_usage_record",
+                          id="e1",source=source,input_tokens=1,output_tokens=2)
+                path.write_text(json.dumps(data))
+                row=self.call("usage",a,"--metrics",str(path),code=0 if source=="other" else 2)
+                if source=="other":
+                    self.assertEqual(row["tokens"],19)
+
+    def test_terminal_contract(self):
+        for client in ("codex","gemini"):
+            with self.subTest(client=client):
+                a=self.invoke("fenced",client=client,issues="")
+                self.assertEqual(a["status"],"done")
+                b=self.invoke("blocked","--resume",SID,"--record",a["record"],client=client,checks="external",code=2)
+                host=self.call("host","external","--dispatch",b["dispatch"])
+                c=self.invoke("host","--resume",SID,"--record",b["record"],"--host-run",host["run"],
+                              client=client,checks="external")
+                self.assertEqual(c["runs"],[host["run"]])
+            for mode,stage in (("malformed","event"),("event-duplicate","event"),("unterminated","terminal"),
+                               ("narrative","parse"),("multiple","parse"),("duplicate","parse"),
+                               ("fields","fields"),("type","fields")):
+                with self.subTest(client=client,mode=mode):
+                    row=self.invoke(mode,client=client,issues="",code=1)
+                    self.assertEqual(row["reason"],"format")
+                    self.assertEqual(row.get("stage"),stage)
+                    if stage=="parse":
+                        self.assertTrue(row["candidates"])
+
+    def test_busy_does_not_consume_host(self):
+        self.tool.write_text("from pathlib import Path\nPath('../launch').touch()\nprint('TASK_CHECK count=1 skip=0')")
+        a=self.invoke("blocked",checks="external",code=2)
+        args=("host","external","--dispatch",a["dispatch"])
+        lock=os.open(self.root,os.O_RDONLY)
+        try:
+            fcntl.flock(lock,fcntl.LOCK_EX)
+            row=self.call(*args,code=2)
+            self.assertEqual((row["status"],row["reason"]),("blocked","busy"))
+            self.assertFalse(Path(a["record"]+".host-external").exists())
+            self.assertFalse((self.base/"launch").exists())
+        finally:
+            os.close(lock)
+        self.assertEqual(self.call(*args)["status"],"passed")
+        self.call(*args,code=2)
+
+    def test_stale_host_and_failed_transfer(self):
+        self.tool.write_text("raise SystemExit(4)")
+        a=self.invoke("blocked",checks="external",code=2)
+        args=("host","external","--dispatch",a["dispatch"])
+        bad=self.call(*args,code=1)
+        self.call(*args,code=2)
+        b=self.invoke("failed-transfer","--host-run",bad["run"],"--resume",SID,"--record",a["record"],
+                      checks="external",code=2)
+        self.assertEqual(b["status"],"needs_host_check")
+        self.tool.write_text("raise SystemExit(0)")
+        self.call("host","external","--dispatch",b["dispatch"],code=2)
+        self.assertFalse(Path(b["record"]+".host-external").exists())
+
+    def test_metrics_sources(self):
+        with tempfile.NamedTemporaryFile(prefix="task-usage-",suffix=".jsonl",dir="/tmp",delete=False) as stream:
+            path=Path(stream.name)
+        self.addCleanup(path.unlink)
+        event=dict(story="brief.md",role="coordinator",round=1,event="token_usage_record",id="a",
+                   input_tokens=6,cached_input_tokens=4,output_tokens=1,source="slice1",elapsed_ms=8)
+        def read(*items,code=0):
+            path.write_text("".join(json.dumps(x)+"\n" for x in items))
+            return self.call("usage","--metrics",str(path),code=code)
+        with self.subTest(role="designer"):
+            result=read(event,event,dict(event,id="b",role="designer",source="slice2",round=2))
+            self.assertEqual(result["tokens"],14)
+            self.assertEqual(result["roles"]["designer"]["elapsed_ms"],8)
+            self.assertIsNone(result["calls"])
+        for patch in (dict(id="b"),dict(input_tokens=5),dict(source="slice2"),dict(mode="cumulative"),
+                      dict(cumulative=True)):
+            with self.subTest(patch=patch):
+                read(event,dict(event,**patch),code=2)
 
     def test_host_requires_live_uncancelled_dispatch(self):
         marker=self.base/"launched"
