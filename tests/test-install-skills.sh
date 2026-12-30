@@ -30,6 +30,44 @@ file_perm_str() {
   ls -l "$1" | awk '{print $1}' | cut -c 1-10
 }
 
+# Copy upgrades must never discard local additions or follow a redirected subdirectory.
+upgrade="$TMP_ROOT/upgrade"
+copy=(bash "$INSTALL_SH" --target "$upgrade" --mode copy --skill task-implement)
+"${copy[@]}" >/dev/null
+printf 'local note\n' > "$upgrade/task-implement/local.md"
+printf 'local override\n' > "$upgrade/task-implement/references/note.txt"
+printf 'changed\n' > "$upgrade/task-implement/SKILL.md"
+TMPDIR="$TMP_ROOT" "${copy[@]}" --force >"$TMP_ROOT/update.txt"
+test -s "$upgrade/task-implement/local.md" || fail 'copy upgrade discarded local addition'
+test -s "$upgrade/task-implement/references/note.txt" || fail 'copy upgrade discarded nested addition'
+cmp "$upgrade/task-implement/SKILL.md" "$REPO_ROOT/skills/task-implement/SKILL.md"
+backup=$(sed -n 's/^Backup: //p' "$TMP_ROOT/update.txt")
+grep -qx changed "$backup/SKILL.md" || fail 'lost customized version of a managed file'
+if bash "$INSTALL_SH" --target "$upgrade" --skill task-implement --mode symlink --force > /dev/null 2>&1; then
+  fail 'symlink install removed an existing real directory'
+fi
+test -s "$upgrade/task-implement/local.md" || fail 'lost local file on refused mode switch'
+# A bad rule block or a failed file listing must abort before touching installed content.
+printf 'keep me\n' > "$upgrade/task-implement/SKILL.md"
+printf '<!-- fish-996:task-handoff-rules:begin -->\n' > "$TMP_ROOT/malformed"
+if TMPDIR="$TMP_ROOT" "${copy[@]}" --force --with-rules "$TMP_ROOT/malformed" --update-rules >/dev/null 2>&1; then
+  fail 'invalid rules accepted'
+fi
+grep -qx 'keep me' "$upgrade/task-implement/SKILL.md" || fail 'invalid rules caused partial upgrade'
+mkdir "$TMP_ROOT/fixture-bin"
+printf '#!/bin/sh\nprintf "%%s\\0" "$1/SKILL.md"\nexit 1\n' > "$TMP_ROOT/fixture-bin/find"
+chmod +x "$TMP_ROOT/fixture-bin/find"
+if PATH="$TMP_ROOT/fixture-bin:$PATH" "${copy[@]}" --force >/dev/null 2>&1; then
+  fail 'reported an upgrade after failed source listing'
+fi
+grep -qx 'keep me' "$upgrade/task-implement/SKILL.md" || fail 'modified copy after failed source listing'
+mv "$upgrade/task-implement/references" "$TMP_ROOT/elsewhere"
+ln -s "$TMP_ROOT/elsewhere" "$upgrade/task-implement/references"
+printf 'outside\n' > "$TMP_ROOT/elsewhere/isolation.md"
+if "${copy[@]}" --force > /dev/null 2>&1; then fail 'followed an unexpected destination symlink'; fi
+grep -qx outside "$TMP_ROOT/elsewhere/isolation.md" || fail 'modified a file outside the skill'
+pass "Copy updates preserve custom files, back up changed managed files and refuse symlink pivots"
+
 # 1. Contract parity: install-skills.sh managed block == templates/AGENTS-handoff-snippet.md managed block
 t1_dir="$TMP_ROOT/t1"
 mkdir -p "$t1_dir"
@@ -98,15 +136,16 @@ pass "Standalone --with-rules --update-rules replaces block and preserves custom
 t4_dir="$TMP_ROOT/t4"
 mkdir -p "$t4_dir"
 cp "$t3_dir/AGENTS.md" "$t4_dir/AGENTS.md"
-awk '{ gsub(/HANDOFF_LEDGER\.md/, "STALE_LEDGER"); print }' "$t4_dir/AGENTS.md" > "$t4_dir/AGENTS.tmp"
+awk '{ gsub(/task-review-loop/, "STALE_REVIEWER"); print }' "$t4_dir/AGENTS.md" > "$t4_dir/AGENTS.tmp"
 mv "$t4_dir/AGENTS.tmp" "$t4_dir/AGENTS.md"
 bash "$INSTALL_SH" --target "$t4_dir/skills" --force --with-rules "$t4_dir/AGENTS.md" --update-rules >/dev/null
 [ -L "$t4_dir/skills/task-handoff" ] || fail "T4: task-handoff symlink missing"
 [ -L "$t4_dir/skills/task-implement" ] || fail "T4: task-implement symlink missing"
 [ -L "$t4_dir/skills/task-review-loop" ] || fail "T4: task-review-loop symlink missing"
 grep -Fq "task-implement" "$t4_dir/AGENTS.md" || fail "T4: rules block missing task-implement"
-grep -Fq "HANDOFF_LEDGER.md" "$t4_dir/AGENTS.md" || fail "T4: rules block not refreshed"
-! grep -Fq "STALE_LEDGER" "$t4_dir/AGENTS.md" || fail "T4: stale text remained"
+grep -Fq "task-review-loop" "$t4_dir/AGENTS.md" || fail "T4: rules block not refreshed"
+! grep -Fq "STALE_REVIEWER" "$t4_dir/AGENTS.md" || fail "T4: stale text remained"
+cmp -s "$t3_dir/AGENTS.md" "$t4_dir/AGENTS.md" || fail "T4: refreshed file differs"
 pass "Combined --target --force --with-rules --update-rules"
 
 # 5. Boundary: CRLF file --update-rules and no-marker append preserve CRLF with zero mixing
@@ -121,7 +160,7 @@ OLD WIN BLOCK
 # Win Footer
 EOF
 bash "$INSTALL_SH" --with-rules "$t5_dir/crlf_update.md" --update-rules >/dev/null
-grep -Fq "HANDOFF_LEDGER.md" "$t5_dir/crlf_update.md" || fail "T5a: CRLF update missing new block"
+grep -Fq "task-review-loop" "$t5_dir/crlf_update.md" || fail "T5a: CRLF update missing new block"
 grep -Fq "# Win Header" "$t5_dir/crlf_update.md" || fail "T5a: CRLF header lost"
 grep -Fq "# Win Footer" "$t5_dir/crlf_update.md" || fail "T5a: CRLF footer lost"
 # Assert EVERY line ends with CR (zero LF-only lines)
@@ -338,7 +377,7 @@ for pair in task-handoff/handoff-template task-implement/implementer-protocol ta
 done
 grep -Fq '必须修' "$SNIPPET_MD" || fail "T13: incomplete review rule"
 designer="$TMP_ROOT/t13/task-handoff/task-handoff/references/handoff-template.md"
-external="$TMP_ROOT/t13/task-implement/task-implement/references/external-worker.md"
+external="$TMP_ROOT/t13/task-implement/task-implement/references/legacy-external.md"
 for term in '约束与授权范围' '未结编号与原文位置' '增量计数' 'designer'; do
   grep -Fq "$term" "$designer" || fail "T13: missing designer handoff $term"
 done
@@ -382,12 +421,15 @@ pass "Repeated rule refreshes preserve project mode and effort overrides"
 
 # 16. Check the actual role assignments in the installed rules and standalone skills.
 LC_ALL=C sort > "$TMP_ROOT/roles.expected" <<'EOF'
-默认 主会话实施
+默认 隔离实施
 主会话实施 主会话 主会话 独立
 隔离实施 主会话 隔离 独立
 全部隔离 隔离 隔离 独立
 EOF
 for rules in "$t1_dir/generated.md" "$TMP_ROOT"/*.preflight; do
+  for marker in task-case ready proof; do
+    grep -Fq "$marker" "$rules" || fail "missing frozen single-task guard $marker in $rules"
+  done
   awk -F'[|]' '
     /默认「/ { sub(/^.*默认「/, ""); sub(/」.*/, ""); print "默认", $0 }
     /^\|/ && NF == 6 {

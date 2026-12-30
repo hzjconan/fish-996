@@ -60,6 +60,37 @@ def session(value):
     return value
 
 
+# Keep the v1 fence guard available even without either legacy script.
+MARKER = re.compile(
+    r"^[\ufeff \t]*(?:(?:[`~]{3,}|<!--)[ \t]*task-batch(?![.\w])"
+    r"|[`~]+[ \t]*task-batch[\w.-]*[ \t]*(?=\r?\n\s*\{))", re.I | re.M)
+
+
+def unbound_task(task):
+    root = ROOT.stat()
+    state = Path(f"/tmp/task-batch-{root.st_dev}-{root.st_ino}.json")
+    require(not os.path.lexists(state) and not os.path.lexists(state.with_suffix(".active")))
+    path = ROOT / task
+    require(path.resolve() == path and path.is_file())
+    raw = path.read_bytes()
+    # Match the v1 parser's universal newlines without changing the bound bytes.
+    text = raw.decode("utf-8").replace("\r\n", "\n").replace("\r", "\n")
+    require(not MARKER.search(text) and not re.search(r"<!--\s*task-case\b", text, re.I))
+    return hashlib.sha256(raw).hexdigest()
+
+
+def brief_stamp(path):
+    # Only the filename enters the client's argv. Check again when it returns.
+    require(re.fullmatch(r"/tmp/task-brief-[a-zA-Z0-9_-]{6,32}\.md", path))
+    with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as f:
+        info = os.fstat(f.fileno())
+        require(stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid()
+                and stat.S_IMODE(info.st_mode) == 0o600 and info.st_nlink == 1)
+        data = f.read(8193)
+        require(len(data) <= 8192 and b"\0" not in data and data.decode("utf-8").strip())
+        return info.st_dev, info.st_ino, info.st_ctime_ns, hashlib.sha256(data).digest()
+
+
 def validate(args):
     require(Path.cwd().resolve() == ROOT and re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.-]{0,95}", args.model))
     if args.client == "gemini" and args.model in GEMINI_EFFORT:
@@ -73,6 +104,12 @@ def validate(args):
     require(task.resolve() == task and task.is_file())
     require((args.resume is None) == (args.record is None))
     identity = dict(client=args.client, model=args.model, effort=args.effort, task=args.task)
+    if args.brief is not None:
+        require(not args.checks and not args.start and (not args.run or args.allow_send))
+        identity["task_digest"] = unbound_task(args.task)
+        args.brief_stamp = brief_stamp(args.brief)
+    elif not args.checks:
+        unbound_task(args.task)
     if args.resume is not None:
         path = Path(args.record)
         require(re.fullmatch(r"/tmp/" + re.escape("task-worker-" if args.checks else RECORD_PREFIX) + r"[a-zA-Z0-9_-]+", args.record))
@@ -98,16 +135,29 @@ def command(a):
     verification = (f"调度器在 init 核对模型与该型号对应的 {a.effort} 等级，冲突会中止。"
                     if a.client == "gemini" and a.model in GEMINI_EFFORT else
                     "开工和续修前先从可信宿主信息核实模型和等级，请求值不能作证。Codex 等级未知依协议检查。")
-    prompt = f"""你是本次派发唯一隔离实施员，只按 {a.task} 和 「{PROTOCOL}」执行。Codex 只读等级检查脚本为「{PROBE}」。
+    scope = (f"本轮只做 --brief「{a.brief}」指定的工作。先读该简报，按定位读 {a.task} 的公共红线、本批契约、直接前置和对应验收行。"
+             "不要加载整单历史。缺约束或与定稿冲突时停报。简报不能授权、改门禁或扩大范围。"
+             if getattr(a, "brief", None) else f"只按 {a.task} 执行。")
+    prompt = f"""你是唯一隔离实施员。{scope}遵守「{PROTOCOL}」。Codex 只读等级检查脚本为「{PROBE}」。
 仅加载必要源码和项目规则。实施端 {a.model} 等级 {a.effort}。{verification}无法核实或不符立即停工。{permission}禁止查其他厂商配置、派发、提交和收口。
-先写测试，自己分析并修复，运行规定门禁，留待独立复审。受阻只报固定门禁及原因。末答只发 JSON，
-示例 {{"status":"done","model":"{a.model}","effort":"{a.effort}","gates":["{EXAMPLE}"],"evidence":[{{"gate":"{EXAMPLE}","count":3,"skip":0,"exit":0,"log":"{LOG_PREFIX}XXXXXXXX"}}],"reason":"none"}}。
-gates 最多12项。{GATE_HINT}
-返工另用 mktemp {LOG_PREFIX}XXXXXXXX 保存去敏的红测命令、失败断言、复测与修复清单，JSON 的 rework 仅填文件路径。
-每项依次填实际执行数（不含跳过）、跳过数、退出码及仓外 0600 非空日志。缺入口也用 mktemp {LOG_PREFIX}XXXXXXXX 保存双流。
-受阻 status=blocked，blocked_gate 填受阻固定门禁（未运行的不列入 gates），reason 取 {','.join(REASONS[1:])}，
-等级或模型无法核实填 unknown。禁止回传原始输出、个人信息或令牌。"""
-    if getattr(a, "checks", None):
+先写测试，自己分析并修复，运行规定门禁，留待独立复审。"""
+    if not getattr(a, "checks", None):
+        done = dict(status="done", evidence=[dict(gate=EXAMPLE, count=3, skip=0, exit=0,
+                                                  log=LOG_PREFIX+"XXXXXXXX")])
+        if getattr(a, "brief", None):
+            done["rework"] = LOG_PREFIX+"YYYYYYYY"
+            prompt += (f"首交、受阻、续修均用 rework 交独立私有说明路径。另用 mktemp {LOG_PREFIX}XXXXXXXX "
+                       "保存去敏的逐项自检、运行编号、受阻原因或返工红绿断言与修复清单。")
+        else:
+            prompt += "返工另存去敏红测、失败断言、复测和修复清单，rework 仅填同类文件路径。"
+            done.update(model=a.model, effort=a.effort, gates=[EXAMPLE], reason="none")
+            prompt += "受阻时也填 model、effort、gates，等级或模型无法核实填 unknown。"
+        prompt += f"""
+末答只发 JSON，最多 4096 字符。完成示例 {json.dumps(done)}。
+最多12项。{GATE_HINT}每项填实际执行数（不含跳过）、跳过数、退出码及仓外 0600 非空日志。
+evidence.log 只交原门禁日志，禁止追加或改写。缺固定入口用 mktemp {LOG_PREFIX}XXXXXXXX 保存双流。
+受阻 status=blocked，blocked_gate 填受阻固定门禁，reason 取 {','.join(REASONS[1:])}，只列已运行项。禁止回传原始输出、个人信息或令牌。"""
+    else:
         loop = a.loop
         d, checks, ids = loop["dispatch"], loop["checks"], loop["issues"]
         check = checks[0]
@@ -134,7 +184,7 @@ gates 最多12项。{GATE_HINT}
                 prompt = "仅复测，不改源码。确认缺陷时先交回 blocked 登记新问题。\n"+prompt
             prompt = ("仅执行 TASK_LOOP 指定批次，重读公共约束、当批范围与直接前置，不加载其他批次历史。"
                       "自检只交回本次派发，不自行推进或操作批次状态。\n") + prompt
-        prompt = prompt.split("末答只发 JSON")[0] + f"""
+        prompt += f"""
 首次重读执行单定稿契约和有效任务。续接核对变更、未结原文和本轮 feedback，不重复加载已结历史。先独立诊断并查同类路径。
 普通项用 python3 -I -B <checker> run <ID> --dispatch {d}。host_only 只交宿主。
 external 仅按本轮获准命令申请，否则交接。查 host_result 日志，失败先返工再交接，已交回的成功项不重复列入 runs（无其余项填 []）。
@@ -285,6 +335,14 @@ class Events:
     def report(self):
         require(self.complete and isinstance(self.answer, str) and len(self.answer) <= 4096)
         data = parse_answer(self.answer)
+        short = bool(getattr(self.args, "brief", None))
+        if short:
+            self.identity({"model", "effort"} <= self.observed or "effort-from-model" in self.observed)
+            data.setdefault("model", self.args.model)
+            data.setdefault("effort", self.args.effort)
+            data.setdefault("gates", [row["gate"] for row in data.get("evidence", [])])
+            if data["status"] == "done":
+                data.setdefault("reason", "none")
         status, reason = data["status"], data["reason"]
         require(status in ("done", "blocked") and reason in REASONS
                 and (reason == "none") == (status == "done"))
@@ -292,7 +350,7 @@ class Events:
             verified = "unverified"
         else:
             require(data["model"] == self.args.model and data["effort"] == self.args.effort)
-            verified = ("client-init" if "effort-from-model" in self.observed
+            verified = ("client" if short else "client-init" if "effort-from-model" in self.observed
                         else "worker-reported")
         gates, evidence = data["gates"], data.get("evidence", [])
         require(isinstance(gates, list) and len(gates) <= 12 and (gates or status == "blocked")
@@ -318,6 +376,8 @@ class Events:
         rework = data.get("rework")
         if rework is not None:
             check_log(rework)
+            if short:
+                require(all(not os.path.samefile(rework, row["log"]) for row in checked))
         return dict(status=status, reason=reason, gates=gates, evidence=checked, rework=rework,
                     blocked_gate=blocked, verification=verified)
 
@@ -390,6 +450,9 @@ def execute(args, identity):
     try:
         state["exit"] = launch(args, events)
         if state["exit"] == 0:
+            if args.brief:
+                require(unbound_task(args.task) == identity["task_digest"]
+                        and brief_stamp(args.brief) == args.brief_stamp)
             state.update(events.report())
         else:
             state["reason"] = "client"
@@ -411,8 +474,8 @@ def execute(args, identity):
     return state
 
 
-def main():
-    signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
+def compatibility():
+    """Only explicit legacy dispatch and management commands load the loop."""
     # During a partial upgrade never execute an old companion to discover
     # whether it understands an explicitly requested batch.
     multi=any(arg.split("=",1)[0] in ("--story","--batch","--revision") for arg in sys.argv[1:])
@@ -423,12 +486,19 @@ def main():
                 raise OSError()
             if multi and f"TASK_BATCH_PROTOCOL = {TASK_BATCH_PROTOCOL}" not in path.read_bytes().decode().splitlines():
                 print(json.dumps(dict(status="blocked",reason="incompatible-"+name)))
-                return 2
+                return None
         except (OSError,UnicodeError):
             print(json.dumps(dict(status="blocked",reason="missing-"+name)))
+            return None
+    return runpy.run_path(str(SKILL/"scripts/task-loop.py"))
+
+
+def main():
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
+    if sys.argv[1:2] and not sys.argv[1].startswith("-") and sys.argv[1] not in ("codex", "gemini"):
+        loop = compatibility()
+        if loop is None or sys.argv[1] not in loop["ACTIONS"]:
             return 2
-    loop = runpy.run_path(str(SKILL/"scripts/task-loop.py"))
-    if sys.argv[1:2] and sys.argv[1] in loop["ACTIONS"]:
         result, code = loop["entry"](globals())
         print(json.dumps(result))
         return code
@@ -437,6 +507,7 @@ def main():
     parser.add_argument("--model", required=True)
     parser.add_argument("--effort", required=True, choices=["low", "medium", "high", "xhigh"])
     parser.add_argument("--task", required=True)
+    parser.add_argument("--brief", help="private Markdown instructions for this foreground turn")
     parser.add_argument("--resume")
     parser.add_argument("--record")
     parser.add_argument("--timeout", type=int, default=1800)
@@ -463,9 +534,12 @@ def main():
         args.request_gate = args.request_gate[0]
     try:
         identity = validate(args)
-        batch = runpy.run_path(str(SKILL/"scripts/task-batch.py"))
-        marked = bool(batch["MARKER"].search((ROOT/args.task).read_text(encoding="utf-8")))
-        if marked:
+        if args.checks:
+            loop = compatibility()
+            if loop is None:
+                return 2
+            batch = runpy.run_path(str(SKILL/"scripts/task-batch.py"))
+        if args.checks and batch["MARKER"].search((ROOT/args.task).read_text(encoding="utf-8")):
             require(args.checks and args.story and args.batch and args.revision)
             if batch.get("TASK_BATCH_PROTOCOL")!=TASK_BATCH_PROTOCOL:
                 print(json.dumps(dict(status="blocked",reason="incompatible-task-batch")))
@@ -476,18 +550,22 @@ def main():
                 print(json.dumps(dict(status="blocked",reason=str(exc))))
                 return 2
         else:
-            require(all(v is None for v in (args.story,args.batch,args.revision)) and not args.allow_send and not args.usage_delta)
-            require(not os.path.lexists(batch["ANCHOR"]) and not os.path.lexists(batch["STATE"]))
+            require(all(v is None for v in (args.story,args.batch,args.revision)) and not args.usage_delta
+                    and (args.brief or not args.allow_send))
+            if args.checks:
+                require(not os.path.lexists(batch["ANCHOR"]) and not os.path.lexists(batch["STATE"]))
     except (ValueError, OSError, TypeError, KeyError, RecursionError):
         parser.error("invalid gate, model, task, timeout or resume evidence")
     if not args.checks and (args.start or any(x is not None for x in (args.checks, args.host_run, args.issues,
                                                                     args.feedback,args.host_only,args.review_round))):
-        parser.error("new protocol requires checks")
+        parser.error("legacy dispatch options require --checks")
     if args.checks and not (args.run or args.start):
         result, code = loop["entry"](globals(),args,identity)
         print(json.dumps(result))
         return code
     if not (args.run or args.start):
+        if args.brief:
+            identity = dict(identity, brief=args.brief)
         print(json.dumps(dict(identity, status="preview", session=args.resume, timeout=args.timeout,
                               request_gate=args.request_gate, command=REQUEST_GATES.get(args.request_gate))))
         return 0
@@ -501,7 +579,11 @@ def main():
             require(stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid()
                     and info.st_nlink == 1 and stat.S_IMODE(info.st_mode) == 0o600)
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            if not args.story:
+            if not args.checks:
+                current = unbound_task(args.task)
+                if args.brief:
+                    require(current == identity["task_digest"] and brief_stamp(args.brief) == args.brief_stamp)
+            elif not args.story:
                 require(not os.path.lexists(batch["ANCHOR"]) and not os.path.lexists(batch["STATE"])
                         and not batch["MARKER"].search((ROOT/args.task).read_text(encoding="utf-8")))
             if args.checks:

@@ -54,9 +54,9 @@ def config_bytes():
         os.close(directory)
 
 
-def config():
-    cfg = json.loads(config_bytes(), object_pairs_hook=distinct)
-    require(isinstance(cfg, dict) and set(cfg) <= {"checks", "log_prefix", "impact"})
+def config(raw=None):
+    cfg = json.loads(config_bytes() if raw is None else raw, object_pairs_hook=distinct)
+    require(isinstance(cfg, dict) and set(cfg) <= {"checks", "log_prefix", "impact", "inputs", "covers"})
     prefix = cfg.get("log_prefix", "task-check")
     require(re.fullmatch(PREFIX, prefix))
     checks = cfg["checks"]
@@ -88,6 +88,19 @@ def config():
     for path, keys in impact.items():
         require(re.fullmatch(ARG, path.rstrip("/")) and not {"..", "."}.intersection(path.split("/"))
                 and isinstance(keys, list) and keys and set(keys) <= checks.keys())
+    local = {key for key, item in checks.items() if item["kind"] != "external"}
+    for field in ("inputs", "covers"):
+        mapping = cfg.get(field, {})
+        require(isinstance(mapping, dict) and mapping.keys() <= local)
+        for key, names in mapping.items():
+            require(isinstance(names, list) and 1 <= len(names) <= 128 and len(set(names)) == len(names))
+            if field == "covers":
+                require(set(names) <= local - {key})
+                require(checks[key]["kind"] == "test" or all(checks[n]["kind"] == "check" for n in names))
+            else:
+                for name in names:
+                    require(isinstance(name, str) and len(name) <= 240 and re.fullmatch(ARG, name.removesuffix("/"))
+                            and not {".", "..", ".git"}.intersection(name.lower().split("/")))
     return checks, prefix
 
 
@@ -138,6 +151,112 @@ def environment(item):
         digest.update(str((info.st_dev, info.st_ino, info.st_size, info.st_mode,
                            info.st_mtime_ns, info.st_ctime_ns)).encode())
     return digest.hexdigest()
+
+
+def input_files(paths):
+    # Walk only reviewed trees. Refuse ignored files (even tracked ones), Git
+    # links, unknown/empty directories, sparse checkouts and special files.
+    args = ["--exclude-standard", "-z", "--", *paths]
+    require(not git("ls-files", "--cached", "--ignored", *args))
+    files = {Path(os.fsdecode(p)) for p in git("ls-files", "--cached", "--others", *args).split(b"\0") if p}
+    directories = {d for p in files for d in p.parents}
+    found = set()
+    pending = [Path(p) for p in paths]
+    for path, name in zip(pending, paths):
+        require((path in directories if name.endswith("/") else path in files)
+                and path.resolve(strict=True) == ROOT/path)
+    while pending:
+        path = pending.pop()
+        mode = path.lstat().st_mode
+        if path in directories:
+            require(stat.S_ISDIR(mode) and path not in files)
+            pending.extend(path.iterdir())
+        else:
+            require(path in files and stat.S_ISREG(mode))
+            found.add(path)
+    require(found == files)
+    return files
+
+
+def reusable_context(key, checks, raw):
+    """An optional optimization. Lack of proof must never prevent the real run."""
+    try:
+        cfg = json.loads(raw, object_pairs_hook=distinct)
+        inputs = cfg.get("inputs", {})
+        keys = [key, *cfg.get("covers", {}).get(key, [])]
+        runner = Path(__file__).resolve()
+        digest = hashlib.sha256(raw)
+        interpreter = Path(sys.executable).stat()
+        digest.update(json.dumps([str(runner), sys.executable, sys.version, tuple(sys.flags),
+                                  interpreter.st_dev, interpreter.st_ino, interpreter.st_ctime_ns]).encode())
+        digest.update(hashlib.sha256(runner.read_bytes()).digest())
+        selected = set()
+        for name in keys:
+            item = checks[name]
+            env = environment(item)
+            require(env)
+            digest.update(env.encode())
+            if name in inputs:
+                paths = inputs[name]
+                # A path passed to the command, including a bare entry script,
+                # must be in its reviewed closure. No implicit extra reads.
+                for arg in [*item["argv"][1:], *item.get("reuse_inputs", [])]:
+                    if "/" in arg or os.path.lexists(arg):
+                        require(any(arg == p.rstrip("/") or (p.endswith("/") and arg.startswith(p))
+                                    for p in paths))
+                selected.update(paths)
+        if selected:
+            for path in sorted(input_files(sorted(selected))):
+                flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+                with os.fdopen(os.open(path, flags), "rb") as handle:
+                    info = os.fstat(handle.fileno())
+                    require(stat.S_ISREG(info.st_mode) and info.st_nlink == 1)
+                    digest.update(os.fsencode(path)+b"\0"+str(info.st_mode).encode()+b"\0")
+                    digest.update(digest_log(handle).encode())
+        return digest.hexdigest()
+    except (OSError, ValueError, RuntimeError, KeyError, TypeError, subprocess.SubprocessError):
+        return None
+
+
+def binding(row, context):
+    return hashlib.sha256(json.dumps([row, context], sort_keys=True).encode()).hexdigest()
+
+
+def covered_count(log, requested, total):
+    log.seek(0)
+    start = True
+    count = None
+    while chunk := log.readline(65536):
+        if start and chunk.startswith(b"TASK_COVER "):
+            marker = re.fullmatch(rb"TASK_COVER ([a-z][a-z0-9-]{0,47}) count=([0-9]{1,7}) skip=0",
+                                  chunk.rstrip(b"\r\n"))
+            require(marker and 0 < int(marker[2]) <= total)
+            if marker[1].decode() == requested:
+                require(count is None)
+                count = int(marker[2])
+        start = chunk.endswith(b"\n")
+    require(count)
+    return count
+
+
+def reuse_report(row, requested, checks, log, raw):
+    key = row["check"]
+    cfg = json.loads(raw, object_pairs_hook=distinct)
+    require(not row["host"] and row["dispatch"] is None and "batch" not in row and not row["skip"])
+    require(requested == key or requested in cfg.get("covers", {}).get(key, []))
+    require(row["kind"] == checks[key]["kind"] and row["gate"] == checks[key]["gate"])
+    context = reusable_context(key, checks, raw)
+    expected = row.pop("binding")
+    require(context and expected == binding(row, context) and raw == config_bytes())
+    scope = "source"
+    if row["source"] != fingerprint():
+        require({key, requested} <= cfg.get("inputs", {}).keys())
+        scope = "inputs"
+    count = row["count"]
+    if requested != key:
+        count = covered_count(log, requested, count) if checks[requested]["kind"] == "test" else 0
+    return dict(status="reusable", check=key, requested=requested, scope=scope, count=count,
+                skip=0, run=row["run"], log=row["log"], digest=row["digest"]), 0
 
 
 def record(rid):
@@ -336,7 +455,8 @@ def run(key, item, prefix, dispatch=None, reuse=None, host=None, batch=None, *,
     if item["kind"] == "external":
         return dict(status="blocked", reason="external-host", check=key, gate=item["gate"]), 2
     source = fingerprint()
-    checks, current_prefix = config()
+    raw = config_bytes()
+    checks, current_prefix = config(raw)
     require(checks[key] == original and current_prefix == prefix)
     if host is not None:
         env = host_environment(key,original,host,parent,batch=batch)
@@ -357,6 +477,7 @@ def run(key, item, prefix, dispatch=None, reuse=None, host=None, batch=None, *,
         require(code == 0 and previous["check"] == key and previous.get("dispatch") == dispatch
                 and previous.get("environment") == env and previous["source"] == source)
         return dict(previous, reused_from=reuse), 0
+    context = reusable_context(key, checks, raw) if not dispatch and host is None and not batch else None
     rid = secrets.token_hex(8)
     if dispatch and not host and not local and batch and data.get("usage_authorized") is True:
         count_attempt(data,rid)
@@ -397,6 +518,8 @@ def run(key, item, prefix, dispatch=None, reuse=None, host=None, batch=None, *,
         row["elapsed_ms"] = round((time.monotonic()-start)*1000)
         row["status"] = "failed" if row["reason"] else "passed"
         row["digest"] = digest_log(log)
+        if context and row["status"] == "passed" and not row["skip"] and context == reusable_context(key, checks, raw):
+            row["binding"] = binding(row, context)
         store(state, row)
     if batch:
         with private(stamp_file(rid),create) as seal:
@@ -413,13 +536,18 @@ def run(key, item, prefix, dispatch=None, reuse=None, host=None, batch=None, *,
     return query("result", rid)
 
 
-def query(op, rid):
+def query(op, rid, *, requested=None):
     state = record(rid)
     with private(state) as f:
         require(os.fstat(f.fileno()).st_size <= 4096)
         row = json.load(f, object_pairs_hook=distinct)
         fields = {"dispatch", "started_ns", "environment", "host", "digest"}
         modern = "digest" in row
+        if "binding" in row:
+            require(modern and re.fullmatch("[a-f0-9]{64}", row["binding"]))
+            fields.add("binding")
+        if op == "reuse":
+            require(row["status"] == "passed" and "binding" in row)
         if "batch" in row:
             require(modern and row["dispatch"] and isinstance(row["batch"],dict))
             fields.add("batch")
@@ -438,7 +566,8 @@ def query(op, rid):
         require(row["reason"] in (None, "missing-tool", "timeout", "command", "counts",
                                   "source-changed", "interrupted"))
         path = row["log"]
-        checks, prefix = config()
+        raw = config_bytes()
+        checks, prefix = config(raw)
         require(path == f"/tmp/{prefix}.{rid}")
         with private(path) as log:
             info = os.fstat(log.fileno())
@@ -482,6 +611,8 @@ def query(op, rid):
                 require(row["exit"] == 0 and not row["timeout"] and row["reason"] is None)
                 if row["kind"] == "test":
                     require((row["count"], row["skip"]) == counts(log) and row["count"] > 0)
+                if op == "reuse":
+                    return reuse_report(row, requested, checks, log, raw)
                 if row["source"] != fingerprint():
                     row.update(status="stale", reason="source-changed")
                 else:
@@ -497,6 +628,8 @@ def query(op, rid):
 
 
 def main(args):
+    if len(args) == 3 and args[0] == "reuse":
+        return query("reuse", args[2], requested=args[1])
     if args[:1] == ["suggest"]:
         checks, _ = config()
         rules = json.loads(config_bytes()).get("impact", {})
@@ -538,6 +671,8 @@ if __name__ == "__main__":
         lock = os.open(ROOT, os.O_RDONLY)
         if sys.argv[1:2] in (["run"], ["clean"]):
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        elif sys.argv[1:2] == ["reuse"]:
+            fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
         data, code = main(sys.argv[1:])
     except BlockingIOError:
         data, code = dict(status="blocked", reason="busy"), 2

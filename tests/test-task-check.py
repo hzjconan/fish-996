@@ -53,6 +53,179 @@ class Runner(unittest.TestCase):
         subprocess.run([sys.executable, "-I", "-B", SCRIPT, "clean", rid], cwd=self.root,
                        stdout=subprocess.DEVNULL, check=False)
 
+    def declared(self):
+        src = self.root/"src"
+        src.mkdir()
+        (src/"example.py").write_text("old")
+        self.tool.write_text("print('TASK_CHECK count=3 skip=0')")
+        self.config["inputs"] = {"unit":["probe.py","src/"]}
+        self.save()
+        return src
+
+    def test_reuse_tracks_contents_without_upgrading_result(self):
+        src = self.declared()
+        row = self.call("run", "unit")
+        rid = row["run"]
+        (self.root/"unrelated").touch()
+        self.assertEqual(self.call("result", rid, code=1)["status"], "stale")
+        proof = self.call("reuse", "unit", rid)
+        self.assertEqual((proof["run"], proof["check"], proof["requested"], proof["count"],
+                          proof["scope"], proof["status"]), (rid,"unit","unit",3,"inputs","reusable"))
+        self.assertNotIn("evidence", proof)
+        self.assertEqual(self.call("result", rid, code=1)["status"], "stale")
+        self.call("reuse", "unit", rid, "--dispatch", "a"*32, code=2)
+        example = src/"example.py"
+        example.write_text("new")
+        self.call("reuse", "unit", rid, code=2)
+        example.write_text("old")
+        self.call("reuse", "unit", rid)
+        example.chmod(0o700)
+        self.call("reuse", "unit", rid, code=2)
+        example.unlink()
+        self.call("reuse", "unit", rid, code=2)
+        example.write_text("old")
+        (src/"added").touch()
+        self.call("reuse", "unit", rid, code=2)
+        (src/"added").unlink()
+        self.tool.write_text("pass")
+        self.call("reuse", "unit", rid, code=2)
+
+    def test_reuse_requires_complete_input_tree(self):
+        src = self.declared()
+        (self.root/".gitignore").write_text("ignored\n")
+        rid = self.call("run", "unit")["run"]
+        (src/"ignored").touch()
+        self.call("reuse", "unit", rid, code=2)
+        self.call("reuse", "unit", self.call("run", "unit")["run"], code=2)
+        (src/"ignored").unlink()
+        (src/"link").symlink_to(self.tool)
+        self.call("reuse", "unit", rid, code=2)
+        (src/"link").unlink()
+        (src/"example.py").unlink()
+        self.call("reuse", "unit", rid, code=2)
+        self.config["inputs"] = {"unit":["missing"]}
+        self.save()
+        self.call("reuse", "unit", self.call("run", "unit")["run"], code=2)
+        self.config["inputs"] = {"unit":[".gitignore"]}
+        self.save()
+        self.call("reuse", "unit", self.call("run", "unit")["run"], code=2)
+
+    def test_reuse_rejects_invalid_declarations(self):
+        self.config["checks"]["host"] = dict(kind="external", gate="integration")
+        for options in ({"inputs":{"host":["probe.py"]}}, {"inputs":{"bad":["probe.py"]}},
+                        {"covers":{"unit":["unit"]}}, {"covers":{"unit":["host"]}},
+                        {"covers":{"host":["unit"]}}, {"covers":{"unit":["bad"]}},
+                        {"inputs":{"unit":[]}}, {"inputs":{"unit":["src//"]}},
+                        {"inputs":{"unit":[".git/config"]}}, {"inputs":{"unit":["../file"]}},
+                        {"inputs":{"unit":["/tmp"]}}, {"inputs":{"unit":["probe.py","probe.py"]}}):
+            self.cfg.write_text(json.dumps(dict(self.config, **options)))
+            self.call("list", code=2)
+
+    def test_reuse_binds_runner_configuration_and_environment(self):
+        self.declared()
+        script = self.base/"runner.py"
+        shutil.copyfile(SCRIPT, script)
+        rid = self.call("run", "unit", script=script)["run"]
+        self.call("reuse", "unit", rid, script=script)
+        script.write_text(script.read_text()+"\n# changed")
+        self.call("reuse", "unit", rid, code=2, script=script)
+        shutil.copyfile(SCRIPT, script)
+        from unittest.mock import patch
+        with patch.dict(os.environ, LANG="test-change"):
+            self.call("reuse", "unit", rid, code=2, script=script)
+        self.entry["timeout"] += 1
+        self.save()
+        self.call("reuse", "unit", rid, code=2, script=script)
+
+    def test_reuse_rechecks_child_tools_and_declared_inputs(self):
+        from unittest.mock import patch
+        src = self.declared()
+        binary = self.base/"test-tool"
+        binary.write_text("#!/bin/sh\nexit 0\n")
+        binary.chmod(0o700)
+        self.config["checks"]["lint"] = dict(kind="check", gate="lint", timeout=2, argv=[binary.name])
+        self.config["covers"] = {"unit":["lint"]}
+        self.config["inputs"]["lint"] = ["lint.cfg"]
+        dep = self.root/"lint.cfg"
+        dep.write_text("a")
+        self.save()
+        with patch.dict(os.environ, PATH=str(self.base)+":"+os.environ["PATH"]):
+            rid = self.call("run", "unit")["run"]
+            (self.root/"unrelated").touch()
+            self.call("reuse", "lint", rid)
+            dep.write_text("b")
+            self.call("reuse", "lint", rid, code=2)
+            dep.write_text("a")
+            self.call("reuse", "lint", rid)
+            binary.write_text("#!/bin/sh\nexit 1\n")
+            self.call("reuse", "lint", rid, code=2)
+            os.link(self.tool, src/"alias")
+            self.assertNotIn("binding", self.call("run", "unit"))
+
+    def test_reuse_refuses_inputs_invalidated_by_the_command(self):
+        self.declared()
+        (self.root/".gitignore").write_text("ignored\n")
+        self.tool.write_text("open('src/ignored','w').close()\nprint('TASK_CHECK count=3 skip=0')")
+        row = self.call("run", "unit")
+        self.assertNotIn("binding", row)
+        self.call("reuse", "unit", row["run"], code=2)
+
+    def test_reuse_refuses_failure_skip_and_empty(self):
+        self.declared()
+        for script, code in [(OK,0),("pass",1),("raise SystemExit(1)",1)]:
+            self.tool.write_text(script)
+            rid = self.call("run", "unit", code=code)["run"]
+            self.call("reuse", "unit", rid, code=2)
+
+    def test_reuse_source_only_and_damaged_evidence(self):
+        self.tool.write_text("print('TASK_CHECK count=3 skip=0')")
+        row = self.call("run", "unit")
+        rid = row["run"]
+        self.assertEqual(self.call("reuse", "unit", rid)["scope"], "source")
+        path = Path(f"/tmp/task-check-{row['project']}-{rid}.json")
+        original = path.read_bytes()
+        for changes in (dict(dispatch="e"*32), dict(host=True), dict(elapsed_ms=123456789)):
+            path.write_text(json.dumps(dict(json.loads(original), **changes)))
+            self.call("reuse", "unit", rid, code=2)
+        old = json.loads(original)
+        old.pop("binding")
+        path.write_text(json.dumps(old))
+        self.call("result", rid)
+        self.call("reuse", "unit", rid, code=2)
+        path.write_bytes(original)
+        log = Path(row["log"])
+        saved = log.read_bytes()
+        log.write_bytes(b"tamper\n"+saved)
+        self.call("reuse", "unit", rid, code=2)
+        log.write_bytes(saved)
+        (self.root/"unrelated").touch()
+        self.call("reuse", "unit", rid, code=2)
+
+    def test_reuse_requires_direct_reviewed_coverage_and_real_test_counts(self):
+        self.config["checks"].update(full=dict(self.entry, gate="full"),
+                                     lint=dict(self.entry, gate="lint", kind="check"))
+        self.config["covers"] = {"full":["unit","lint"]}
+        self.save()
+        self.tool.write_text("print('TASK_CHECK count=3 skip=0')")
+        rid = self.call("run", "full")["run"]
+        lint = self.call("reuse", "lint", rid)
+        self.assertEqual((lint["check"], lint["requested"], lint["count"]), ("full","lint",0))
+        self.call("reuse", "unit", rid, code=2)
+        self.call("reuse", "full", self.call("run", "unit")["run"], code=2)
+        marker = "print('TASK_COVER unit count=2 skip=0')\n"
+        for bad in (marker*2, marker.replace("2","4"), marker.replace("2","0"),
+                    marker.replace("skip=0","skip=1"),marker.replace("unit","another")):
+            self.tool.write_text(bad+"print('TASK_CHECK count=3 skip=0')")
+            self.call("reuse", "unit", self.call("run", "full")["run"], code=2)
+        self.tool.write_text(marker+"print('TASK_CHECK count=3 skip=0')")
+        rid = self.call("run", "full")["run"]
+        self.assertEqual(self.call("reuse", "unit", rid)["count"], 2)
+        self.config["inputs"] = {"full":["probe.py"],"unit":["probe.py"],"lint":["probe.py"]}
+        self.save()
+        rid = self.call("run", "full")["run"]
+        (self.root/"unrelated").touch()
+        self.assertEqual(self.call("reuse", "unit", rid)["scope"], "inputs")
+
     def test_install_and_fallback(self):
         for mode in ("copy", "symlink"):
             target = self.base/mode

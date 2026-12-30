@@ -39,14 +39,13 @@ Target presets:
 
 Options:
   --list               List all installable skills in this repository
-  # Batch v1: co-install task-implement + task-review-loop in one target.
-  # Add task-check for manifests or external batches. Check capabilities from the project root.
+  # Native coordination needs no state script. Pin frozen batch-v1 runs before upgrading.
   --target <dst>       Destination preset or directory path (optional when --with-rules is provided)
   --skill <name>       Install only the specified skill (repeatable; default: all)
   --mode symlink|copy  Install via symlink (default, auto-updates on git pull) or copy
   --with-rules <file>  Idempotently append default trigger rules to an AGENTS.md / CLAUDE.md / GEMINI.md file
   --update-rules       In-place update the managed rules block (requires --with-rules; preserves content outside markers)
-  --force              Replace existing skill at destination
+  --force              Refresh copies or replace symlinks, preserving local additions
   --dry-run            Show planned actions without modifying the filesystem
   -h, --help           Show this help message
 
@@ -82,32 +81,55 @@ resolve_target() {
 }
 
 print_managed_rules_block() {
+  # One canonical template for both manual and scripted installations.
   local cr="$1"
-  local line
-  while IFS= read -r line; do
-    printf '%s%s\n' "$line" "$cr"
-  done <<'EOF'
-<!-- fish-996:task-handoff-rules:begin -->
-## 任务工作流
+  awk -v cr="$cr" '
+    /^<!-- fish-996:task-handoff-rules:begin -->/ { copying=1 }
+    copying { sub(/\r$/, ""); printf "%s%s\n", $0, cr }
+    /^<!-- fish-996:task-handoff-rules:end -->/ { exit }
+  ' "$REPO_ROOT/templates/AGENTS-handoff-snippet.md"
+}
 
-- 主会话先用已有信息按本次口令、同 Story 已选模式、项目「任务模式」、自动选择的顺序确定分工。受派节点只执行各自协议。
-- 除全部隔离或用户明确「本次跳过等级检查」外，主会话实际等级须匹配本次要求、项目「主会话要求」或默认 High。仅 Codex CLI 未提供本轮实际等级时，先运行一次 `python3 -I -B .agents/skills/task-implement/scripts/codex-effort.py`（其他安装位置用已知 task-implement 路径）。仅采信退出 0 的等级，同轮复用。不符或仍未知立即停报实际值和要求，不做其他查询或派发。
-- 自动选择默认「主会话实施」。起步上下文不干净选「全部隔离」，高风险或设计后余量不足升为「隔离实施」。指定主会话实施但上下文不通过时停报。
-- 仅主会话在本 Story 首次写代码或做实验前确认实施方，可与拍板合问，设计、咨询和只读复审不提前问。尚未确认只问一次「这次由谁实施？可指定主会话、原生独立实施员或客户端与档位，也可说不指定。」未答等待。已指定或明确「不指定」「按原规则」不重问。仅选隔离分工仍需确认。不指定沿用原分工、等级与原生调度，禁止默认外发。单批复用原选择和会话。多批一次确认默认策略和按批覆盖，复测及返工回主责批次原会话，换 Story 重置。用户改选从新指令，分工冲突或需换人先核对。选择不代替开工授权或外发许可。
-- 新任务按用户指定、项目「实施粒度」、自动判断选择。旧定稿单无声明即单批，不加步骤。多批仅在同一单写 task-batch v1，开工前按已安装协议核对能力，不可降级。多批自动模式至少升到隔离实施，显式主会话实施冲突先核对。按批新建独立会话，串行写入，核验及到期独立 High 检查点通过后默认继续。用户指定暂停点须停报并等明确继续。
-- 多批每个检查点最多 2 轮，最终同版全量后另派全新独立 High 正式复审，最多 5 轮。连续两轮同一阻断未结停报。批次不单独验收、提交或改定稿。
-- `task-handoff` 在 `docs/handoffs/` 起草和修订，用户拍板后定稿。获准开工用 `task-implement` 按表实施，验收前用 `task-review-loop` 派独立只读审查员，最多 5 轮。
-- 原实施员按验收 ID 自检实际入口、行为反例、同类输入与相邻路径、实跑用例和命令、计数与缺口，自行诊断和复测。主会话核对门禁，裁决后将编号问题原文交原实施员，独立审查员复核红绿证据、回归或异议。
-- 明确逻辑缺陷先仅补测试，留未修版本及针对性失败后才改生产。阻断和必须修未结均不通过。仅单批且快照可靠、前证完整、低风险修改封闭时可限定增量复核。
-- 用户确认验收前不勾任务、不提交或推送、不改台账。确认后先按需更新 `HANDOFF_LEDGER.md` 和 `CODEBASE_MAP.md` 再提交。
-
-| 任务模式 | 设计 | 实施与返工 | 只读复审 |
-|---|---|---|---|
-| 主会话实施 | 主会话 | 主会话 | 独立 |
-| 隔离实施 | 主会话 | 隔离 | 独立 |
-| 全部隔离 | 隔离 | 隔离 | 独立 |
-<!-- fish-996:task-handoff-rules:end -->
-EOF
+# Only paths shipped by this skill are candidates for replacement. Back up
+# changed files outside the project. Never overwrite through links or remove
+# an installation tree, which may also contain user-defined notes and tools.
+update_copy() {
+  local src="$1" dst="$2" path rel target backup="" stage listing tmp
+  listing="$(mktemp "${TMPDIR:-/tmp}/fish996.XXXXXXXX")"
+  TMP_FILES+=("$listing")
+  find "$src" -mindepth 1 -print0 > "$listing"
+  for stage in check install; do
+    while IFS= read -r -d '' path; do
+      rel="${path#"$src"/}"
+      target="$dst/$rel"
+      if [ -L "$target" ] || [ -L "$path" ] ||
+         { [ ! -f "$path" ] && [ ! -d "$path" ]; } ||
+         { [ -e "$target" ] && [ -d "$path" ] && [ ! -d "$target" ]; } ||
+         { [ -e "$target" ] && [ -f "$path" ] && [ ! -f "$target" ]; }; then
+        echo "Error: incompatible path in copy installation: $rel" >&2
+        return 1
+      fi
+      [ "$stage" = install ] || continue
+      if [ -d "$path" ]; then
+        mkdir -p "$target"
+        continue
+      fi
+      if [ -f "$target" ]; then
+        if cmp -s "$path" "$target"; then continue; fi
+        if [ -z "$backup" ]; then
+          backup="$(mktemp -d "${TMPDIR:-/tmp}/fish996-backup.XXXXXXXX")"
+          echo "Backup: $backup"
+        fi
+        mkdir -p "$(dirname "$backup/$rel")"
+        cp -p "$target" "$backup/$rel"
+      fi
+      # Atomic replacement also avoids changing any other hard link.
+      tmp="$(mktemp "$dst/.fish996.XXXXXXXX")"
+      TMP_FILES+=("$tmp")
+      cp -p "$path" "$tmp"
+      mv -f "$tmp" "$target"
+    done < "$listing"
+  done
 }
 
 detect_file_crlf() {
@@ -212,6 +234,36 @@ if [ "$MODE" != "symlink" ] && [ "$MODE" != "copy" ]; then
   exit 1
 fi
 
+if [ -n "$RULES_FILE" ]; then
+  MARKER_BEGIN="<!-- fish-996:task-handoff-rules:begin -->"
+  MARKER_END="<!-- fish-996:task-handoff-rules:end -->"
+  template="$REPO_ROOT/templates/AGENTS-handoff-snippet.md"
+  [ -s "$template" ] || { echo "Error: missing rules template" >&2; exit 1; }
+  read -r bc ec bl el < <(inspect_markers "$template" "$MARKER_BEGIN" "$MARKER_END")
+  if [ "$bc" -ne 1 ] || [ "$ec" -ne 1 ] || [ "$bl" -ge "$el" ]; then
+    echo "Error: invalid managed template" >&2
+    exit 1
+  fi
+  BC=0
+  EC=0
+  BL=0
+  EL=0
+  EOL_CR=""
+
+  if [ -f "$RULES_FILE" ]; then
+    read -r BC EC BL EL < <(inspect_markers "$RULES_FILE" "$MARKER_BEGIN" "$MARKER_END")
+    if detect_file_crlf "$RULES_FILE"; then
+      EOL_CR="$(printf '\r')"
+    fi
+  fi
+
+  if ! { [ "$BC" -eq 0 ] && [ "$EC" -eq 0 ]; } &&
+     ! { [ "$BC" -eq 1 ] && [ "$EC" -eq 1 ] && [ "$BL" -lt "$EL" ]; }; then
+    echo "Error: malformed fish-996 rules markers in $RULES_FILE (begin=$BC at line $BL, end=$EC at line $EL); refusing to modify file." >&2
+    exit 1
+  fi
+fi
+
 if [ -n "$TARGET" ]; then
   if [ ${#SELECTED_SKILLS[@]} -eq 0 ]; then
     while IFS= read -r s; do
@@ -250,10 +302,19 @@ if [ -n "$TARGET" ]; then
         echo "Error: destination already exists: $dst (re-run with --force to replace)" >&2
         exit 1
       fi
-      if [ "$DRY_RUN" -eq 1 ]; then
-        echo "[dry-run] rm -rf $dst"
+      if [ -L "$dst" ]; then
+        if [ "$DRY_RUN" -eq 0 ]; then unlink "$dst"; fi
+      elif [ "$MODE" = copy ] && [ -d "$dst" ] && [ ! "$src" -ef "$dst" ]; then
+        if [ "$DRY_RUN" -eq 1 ]; then
+          echo "[dry-run] update shipped files in $dst"
+        else
+          update_copy "$src" "$dst"
+          echo "Updated (copy): $skill -> $dst"
+        fi
+        continue
       else
-        rm -rf "$dst"
+        echo "Error: refusing to replace a real directory or file: $dst. Move it aside first." >&2
+        exit 1
       fi
     fi
 
@@ -276,21 +337,6 @@ if [ -n "$TARGET" ]; then
 fi
 
 if [ -n "$RULES_FILE" ]; then
-  MARKER_BEGIN="<!-- fish-996:task-handoff-rules:begin -->"
-  MARKER_END="<!-- fish-996:task-handoff-rules:end -->"
-  BC=0
-  EC=0
-  BL=0
-  EL=0
-  EOL_CR=""
-
-  if [ -f "$RULES_FILE" ]; then
-    read -r BC EC BL EL < <(inspect_markers "$RULES_FILE" "$MARKER_BEGIN" "$MARKER_END")
-    if detect_file_crlf "$RULES_FILE"; then
-      EOL_CR="$(printf '\r')"
-    fi
-  fi
-
   if [ "$BC" -eq 0 ] && [ "$EC" -eq 0 ]; then
     if [ "$DRY_RUN" -eq 1 ]; then
       echo "[dry-run] append default trigger rules to $RULES_FILE"
@@ -305,7 +351,7 @@ if [ -n "$RULES_FILE" ]; then
       print_managed_rules_block "$EOL_CR" >> "$RULES_FILE"
       echo "Appended default trigger rules to: $RULES_FILE"
     fi
-  elif [ "$BC" -eq 1 ] && [ "$EC" -eq 1 ] && [ "$BL" -lt "$EL" ]; then
+  else
     if [ "$UPDATE_RULES" -eq 0 ]; then
       echo "Rules already present in $RULES_FILE (skipped)."
     elif [ "$DRY_RUN" -eq 1 ]; then
@@ -325,8 +371,5 @@ if [ -n "$RULES_FILE" ]; then
       cat "$OUT_TMP" > "$RULES_FILE"
       echo "Updated managed rules block in: $RULES_FILE"
     fi
-  else
-    echo "Error: malformed fish-996 rules markers in $RULES_FILE (begin=$BC at line $BL, end=$EC at line $EL); refusing to modify file." >&2
-    exit 1
   fi
 fi

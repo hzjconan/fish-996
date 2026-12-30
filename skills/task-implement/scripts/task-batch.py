@@ -302,6 +302,7 @@ def capabilities(external=False):
         require(manifest,"missing-manifest")
         component(implement/"scripts/task-worker.py","task-worker",marker)
         component(implement/"references/external-worker.md","external-protocol")
+        component(implement/"references/legacy-external.md","legacy-external-protocol")
     if manifest:
         component(CHECKER,"task-check",marker)
         try:

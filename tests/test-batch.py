@@ -1488,6 +1488,12 @@ assert send('clean')=={'phase':'cleaned'}
         self.assertEqual(p.returncode,2)
         self.assertEqual(json.loads(p.stdout)["reason"],"missing-task-check")
 
+    def test_legacy_external_protocol_required(self):
+        target = self.installed(skills=("task-implement", "task-review-loop", "task-check"))
+        self.installed_checks()
+        (target/"task-implement/references/legacy-external.md").unlink()
+        self.call("capabilities", "--external", error="missing-legacy-external-protocol")
+
     def test_f08_missing_loop(self):
         target=self.installed()
         (target/"task-implement/scripts/task-loop.py").unlink()
