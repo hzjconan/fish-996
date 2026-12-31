@@ -27,9 +27,9 @@
 
 推荐让旗舰模型读实际代码、定接口和验收条件，用已授权的低成本原生实施员执行，最后由独立旗舰模型查漏。主会话直接调度。一个可验收成果一份施工单，批内步骤、门禁、返工都不另开单。
 
-1. **设计**　让 task-handoff 给出[施工单](skills/task-handoff/references/handoff-template.md)。把关键入口、归属、状态变化和错误反例写进当前批次。实施人能按顺序动手，无需重新做架构选择。很小的单批可由主会话直接完成。
-2. **实施**　确认实施方和授权后，按[实施员协议](skills/task-implement/references/implementer-protocol.md)先测后改。跨模块确有独立交付时才[按批交接](skills/task-implement/references/batches.md)。每批新上下文，串行写，批内返工回原人。只传当批切片与直接前置的已核验结果。高风险在错误会向下游传播前安排独立检查点，用户暂停点另计。
-3. **验证**　实施员自己诊断失败。主会话核对已有证据，按改动补跑受影响项。同版最终全量通过再送审。项目可沿用原命令，或选装 [task-check](skills/task-check/SKILL.md)。普通运行可用 `reuse ID RUN` 查中间证据，跨版本和父子覆盖需明确审查[输入范围和计数](skills/task-check/references/contract.md)。受限执行、最终验收及旧派发的凭据不可替代。
+1. **设计**　让 task-handoff 给出[施工单](skills/task-handoff/references/handoff-template.md)。把关键入口、归属、状态变化和错误反例写进当前批次。实施人能按顺序动手，无需重新做架构选择。默认隔离实施。只有微小、低风险、范围封闭且不改共享契约的单批，才可自动选择主会话实施。起步上下文混杂或不足时，设计也隔离。
+2. **实施**　同一 Story 首次实施或实验前确认实施方，已指定或明确不指定就不再问。定稿后另核对开工授权，按[实施员协议](skills/task-implement/references/implementer-protocol.md)先测后改。跨模块确有独立交付时才[按批交接](skills/task-implement/references/batches.md)。每批新上下文，串行写，批内返工回原人。只传当批切片与直接前置的已核验结果。高风险在错误会向下游传播前安排独立检查点，用户暂停点另计。
+3. **验证**　实施员自己诊断失败。主会话核对已有证据，按改动补跑受影响项。同版最终全量通过再送审。项目可沿用原命令，或选装 [task-check](skills/task-check/SKILL.md)。原生中间自检的普通运行可用 `reuse ID RUN` 查中间证据，跨版本和父子覆盖需明确审查[输入范围和计数](skills/task-check/references/contract.md)。受限执行、最终验收及旧派发的凭据不可替代。
 4. **复审**　[独立审查员](skills/task-review-loop/references/reviewer-protocol.md)先按需求反推所有入口与反例，再对照施工单、差异与实跑结果，一次交回可证实的问题和盲区。默认一人，只有两组高风险各自值得深查且责任清晰时才两人同版并行。主会话裁决，同根因一次返给原人，复测相邻路径和新引入的风险。每检查点最多两轮，正式最多五轮，连续两轮同一阻断未结也要停报。未解决的必修项不能通过。
 
 ### 试用与成本复盘
@@ -40,7 +40,9 @@
 
 ### 可选跨端与旧任务
 
-新单无需调度脚本、派发编号或 JSON 批次块。仅已选跨客户端时按[跨端说明](skills/task-implement/references/external-worker.md)用 `--brief` 指向私有当批指令，默认预览。每次实际发送或续接都要核对许可。模型选择不授予外发或提权。
+原生实施由主会话直接调度。新单无需派发编号或 JSON 批次块。仅已选跨客户端时按[跨端说明](skills/task-implement/references/external-worker.md)用 `--brief` 指向私有当批指令，默认预览。每次实际发送或续接都要核对许可。模型选择不授予外发或提权。
+
+[Codex 与 Gemini 双向操作示例](https://github.com/hzjconan/fish-996/wiki/Bidirectional-worker)覆盖首次预览、获准后用 `--allow-send --run` 执行，以及用新简报和原批次的 `--resume`、`--record` 续修。换批新开会话。前台返回 `done` 后还要核验证据并独立复审。
 
 **先检查在途任务再升级。** 已冻结的 task-batch v1、task-case 声明、旧派发和旧会话按原版本、原工作区和记录续做，保留对应技能和项目适配器（例如 `65ed351`），不改旧单或混用记录。无批次声明的旧单仍按单批。详见[旧协议](skills/task-implement/references/legacy-external.md)。旧路径的离线验收示例在本仓根执行。
 
@@ -68,7 +70,7 @@ bash tests/test-install-skills.sh
 >
 > 头脑风暴一下缓存方案，让 gemini 当风险怀疑者
 
-- **流程**：默认 3 名参与者、2 轮质疑。第 0 轮各自独立作答、互不可见，随后匿名（A/B/C）交叉质疑，最后由主会话综合。主会话不参与发言，保留分歧，不替你拍板。
+- **流程**：默认 3 名参与者、2 轮质疑。首轮后推荐一致且无未回应质疑时可提前收敛。第 0 轮各自独立作答、互不可见，随后匿名（A/B/C）交叉质疑，最后由主会话综合。主会话不参与发言，保留分歧，不替你拍板。
 - **来源**：默认使用宿主原生子代理。你要求跨模型或原生节点不够时，才调用 `codex exec`（`-s read-only`）或 `agy`（`--mode plan`），一律只读。
 - **说人话即可**：模型和等级用自然语言说，如「opus 高」「两个 claude 一个 gemini」「怀疑者用 codex」「全员拉满」。开头不用管谁坐哪个位置。每次分派前都会列出阵容表供你确认，有歧义时给出选项。
 - **A/B/C 是什么**：阵容表和报告里的匿名席位代号，不是角色。每个代号对应一个视角加一个模型。质疑轮里，参与者只看到代号，看不到彼此用的模型。确认阵容时可以按代号修改，如「C 换成 sonnet」。
