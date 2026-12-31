@@ -397,6 +397,51 @@ for skill in $task_skills; do
 done
 pass "Standalone entrypoints share the same first-stage routing and effort checks"
 
+# Check distribution of the stop branches before the longer procedures.
+missing=0
+for term in '到此结束，不查等级、不问实施方、不派发、不写单、不独审' 'AGENTS.md/CLAUDE.md/GEMINI.md' 'python3 -I -B .agents/skills/task-implement/scripts/codex-effort.py' '禁止轻量绕过'; do
+  grep -Fq "$term" "$TMP_ROOT/task-handoff.preflight" || { echo "T14: missing $term" >&2; missing=1; }
+done
+short="$TMP_ROOT/t13/task-handoff/task-handoff/SKILL.md"
+for term in '短单到此结束' '跨端' '用户拍板' '开工授权' '真实入口' '验收'; do
+  sed '/^## 完整单/,$d' "$short" | grep -Fq "$term" || { echo "T14: short path missing $term" >&2; missing=1; }
+done
+[ "$missing" = 0 ] || fail "T14: standalone routes incomplete"
+
+# Compare the actual installed text, including standalone links. These are
+# distribution and wording checks, not a model-behavior evaluation.
+sed '1d; /^- task-handoff /,$d' "$t1_dir/generated.md" > "$TMP_ROOT/canonical"
+for skill in $task_skills; do
+  cmp -s "$TMP_ROOT/canonical" "$TMP_ROOT/$skill.preflight" ||
+    fail "T14: $skill standalone routing differs from managed rules"
+  bash "$INSTALL_SH" --target "$TMP_ROOT/t14/$skill" --skill "$skill" --mode symlink >/dev/null
+  linked="$TMP_ROOT/t14/$skill/$skill"
+  [ -L "$linked" ] && cmp -s "$linked/SKILL.md" "$TMP_ROOT/t13/$skill/$skill/SKILL.md" ||
+    fail "T14: $skill standalone link unreadable or differs from copy"
+done
+pass "Managed text matches each standalone copy and linked entrypoint"
+
+for term in '只读调研' '正式设计' '文案错字' '默认至少 High' '不可比'; do
+  grep -Fq "$term" "$TMP_ROOT/canonical" || fail "T14: missing routing guidance $term"
+done
+for term in '固定 High 不接受 xhigh' '至少 High 接受 xhigh'; do
+  grep -Fq "$term" "$SNIPPET_MD" || fail "T14: missing effort example $term"
+done
+grep -Fq 'Codex High < xhigh' "$TMP_ROOT/canonical" || fail "T14: missing installed Codex effort order"
+for entry in "$t1_dir/generated.md" "$short" "$TMP_ROOT/t13/task-implement/task-implement/SKILL.md"; do
+  for term in '已指定' '未答等待' '仅选隔离'; do
+    grep -Fq "$term" "$entry" || fail "T14: missing implementation selection rule $term"
+  done
+done
+review="$TMP_ROOT/t13/task-review-loop/task-review-loop"
+for term in '正式复审每轮先完成整单同版全量' '从未参与该 Story' '六类实证' '建议不阻断' '直接整体续审' '可还原快照' '全部未结项'; do
+  grep -Fq "$term" "$review/SKILL.md" || fail "T14: missing review guidance $term"
+done
+for term in '查完其余' '同根因家族' '建议不阻断'; do
+  grep -Fq "$term" "$review/references/reviewer-protocol.md" || fail "T14: missing reviewer guidance $term"
+done
+pass "Installed routing examples and review safeguards are present"
+
 # 15. Project-specific role and effort settings survive managed-rule refreshes.
 t15_dir="$TMP_ROOT/t15"
 mkdir -p "$t15_dir"
