@@ -2,6 +2,7 @@
 import argparse
 import fcntl
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
@@ -234,6 +235,58 @@ def parse_answer(text):
     return data
 
 
+class GeminiSteps:
+    """Track visible deltas in order. The result repeats progress as well as the reply."""
+    def __init__(self):
+        self.index = self.kind = None
+        self.done = True
+        self.tool_shape = False
+        self.visible = io.StringIO()
+        self.start = self.text_steps = self.visible_bytes = 0
+        self.stage = "event"
+
+    def update(self, row):
+        index, kind, state = row["step_index"], row["step_type"], row["state"]
+        require(type(index) is int and index >= 0 and state in ("ACTIVE", "DONE", "ERROR"))
+        require(kind in ("user_input", "system_message", "agent_response", "tool") and not row.get("error"))
+        if kind == "system_message":
+            require(state == "DONE" and "tool_name" not in row and "tool_info" not in row)
+        if index != self.index:
+            require(self.done and (self.index is None or index == self.index + 1))
+            require(state != "ERROR")
+            self.index, self.kind = index, kind
+            self.start = self.visible.tell()
+            self.tool_shape = kind == "tool"
+        else:
+            require(not self.done and kind == self.kind)
+        if kind == "tool":
+            self.tool_shape = (self.tool_shape and isinstance(row.get("tool_name"), str)
+                               and bool(row["tool_name"]) and "tool_info" in row)
+        # A failed active tool closes only this step. It cannot be the final reply.
+        require(state != "ERROR" or self.tool_shape)
+        self.done = state != "ACTIVE"
+        if kind == "agent_response":
+            require("tool_name" not in row and "tool_info" not in row)
+            delta = row.get("text_delta", "")
+            require(isinstance(delta, str))
+            self.visible_bytes += len(delta.encode("utf-8"))
+            require(self.visible_bytes <= 8*1024*1024)
+            if delta and self.visible.tell() == self.start:
+                self.text_steps += 1
+            self.visible.write(delta)
+        else:
+            require("text_delta" not in row)
+
+    def final(self, response):
+        if self.index is None:
+            return response
+        self.stage = "step"
+        require(self.done and self.kind == "agent_response" and self.visible.tell() > self.start)
+        self.stage = "aggregate"
+        require(self.visible.getvalue() == response)
+        return response[self.start:]
+
+
 class Events:
     def __init__(self, args):
         self.args = args
@@ -241,6 +294,7 @@ class Events:
         self.complete = False
         self.observed = set()
         self.failure = self.usage = None
+        self.steps = GeminiSteps() if args.client == "gemini" and not getattr(args, "checks", None) else None
 
     def identity(self, ok):
         if not ok:
@@ -256,7 +310,11 @@ class Events:
 
     def accept(self, e):
         self.failure = "format"
+        if self.steps:
+            require(("step_update" in e) == (e["event"] == "step_update"))
         self._accept(e)
+        if self.steps:
+            self.steps.stage = "event"
         self.failure = None
 
     def _accept(self, e):
@@ -290,6 +348,13 @@ class Events:
             self.answer = e["item"]["text"]
         elif codex and kind == "turn.completed":
             self.complete = True
+        elif self.steps and kind == "step_update":
+            self.steps.stage = "step"
+            row = e["step_update"]
+            self.check(row, observe=False)
+            self.identity(row.get("conversation_id", self.sid) == self.sid
+                          and row.get("thread_id", self.sid) == self.sid)
+            self.steps.update(row)
         elif not codex and kind == "result":
             result = e["result"]
             self.check(result)
@@ -297,8 +362,11 @@ class Events:
                 self.failure = "client"
                 raise ValueError()
             self.identity(result["conversation_id"] == self.sid)
-            self.answer = result["response"]
+            self.answer = self.steps.final(result["response"]) if self.steps else result["response"]
             self.complete = True
+        elif self.steps and self.steps.index is not None:
+            self.steps.stage = "step"
+            raise ValueError()
 
         if self.complete:
             usage = (e if codex else e["result"]).get("usage")
@@ -333,8 +401,14 @@ class Events:
                         self.usage.pop(part,None)
 
     def report(self):
+        if self.steps:
+            self.steps.stage = "answer"
         require(self.complete and isinstance(self.answer, str) and len(self.answer) <= 4096)
+        if self.steps:
+            self.steps.stage = "json"
         data = parse_answer(self.answer)
+        if self.steps:
+            self.steps.stage = "schema"
         short = bool(getattr(self.args, "brief", None))
         if short:
             self.identity({"model", "effort"} <= self.observed or "effort-from-model" in self.observed)
@@ -361,6 +435,8 @@ class Events:
         blocked = data.get("blocked_gate")
         require(blocked is None or (status == "blocked" and re.fullmatch(GATE, blocked)))
         require(isinstance(evidence, list) and len(evidence) == len(gates))
+        if self.steps:
+            self.steps.stage = "evidence"
         checked = []
         for gate, row in zip(gates, evidence):
             require(row["gate"] == gate)
@@ -451,6 +527,8 @@ def execute(args, identity):
         state["exit"] = launch(args, events)
         if state["exit"] == 0:
             if args.brief:
+                if events.steps:
+                    events.steps.stage = "brief"
                 require(unbound_task(args.task) == identity["task_digest"]
                         and brief_stamp(args.brief) == args.brief_stamp)
             state.update(events.report())
@@ -462,8 +540,13 @@ def execute(args, identity):
         state["reason"] = "interrupted"
     except OSError:
         state["reason"] = "launch"
-    except (TypeError, ValueError, KeyError, AttributeError, RecursionError, IndexError):
-        pass
+    except (TypeError, ValueError, KeyError, AttributeError, RecursionError, IndexError) as exc:
+        if events.steps:
+            stage = "identity" if events.failure == "client-identity" else events.steps.stage
+            state["diagnostic"] = dict(stage=stage, text_steps=events.steps.text_steps,
+                                       answer_chars=len(events.answer) if isinstance(events.answer, str) else 0)
+            if isinstance(exc, json.JSONDecodeError):
+                state["diagnostic"]["offset"] = exc.pos
     state.update(request_gate=args.request_gate, session=events.sid, observed=sorted(events.observed))
     with tempfile.NamedTemporaryFile("w", dir="/tmp", prefix=RECORD_PREFIX, delete=False) as f:
         json.dump(dict(state, root=str(ROOT), request=identity), f)

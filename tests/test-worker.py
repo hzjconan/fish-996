@@ -10,12 +10,29 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
 SID = '11111111-1111-4111-8111-111111111111'
+INITIAL, TEXT, TOOL = "user_input", "agent_response", "tool"
+ACTIVE, DONE = "ACTIVE", "DONE"
+
+
+def step(index, kind, delta=None, state=DONE, **extra):
+    row = dict(step_index=index, step_type=kind, state=state, **extra)
+    if kind == TOOL:
+        row.update(tool_name="hidden", tool_info={})
+    if delta is not None:
+        row["text_delta"] = delta
+    return row
+
+
 FAKE = r'''
 import json, os, pathlib, sys, time
 p = pathlib.Path
 assert not os.getenv("FAKE_API_KEY")
 p("args").write_text(json.dumps(sys.argv))
 mode = p("mode").read_text()
+if mode == "stream":
+    for row in json.loads(p("stream").read_text()):
+        print(json.dumps(row))
+    sys.exit(0)
 if mode == "timeout": time.sleep(6)
 if mode == "fail": sys.exit(22)
 if mode == "wrong": SID = SID.replace("1","2")
@@ -126,13 +143,192 @@ class Worker(unittest.TestCase):
             self.assertNotIn("hidden", record.read_text())
         self.assertEqual(p.returncode==0, result["status"] in ("done","preview"))
         self.assertEqual(args.exists(), run)
-        return result
+        return (p.returncode, result) if mode == "stream" else result
 
     def note(self):
         with tempfile.NamedTemporaryFile(dir="/tmp", prefix="task-brief-", suffix=".md", delete=False) as f:
             f.write(b"hidden review feedback")
         self.addCleanup(Path(f.name).unlink, missing_ok=True)
         return ["--brief", f.name]
+
+    def brief_fixture(self):
+        self.install("copy")
+        self.brief = self.note()[1]
+        with tempfile.NamedTemporaryFile(dir="/tmp", prefix="task-check.", delete=False) as note:
+            note.write(b"Offline report")
+        self.addCleanup(Path(note.name).unlink)
+        self.model = "gemini-helium-medium"
+        self.reply = dict(status="done", rework=note.name, evidence=[
+            dict(gate="unit", count=3, skip=0, exit=0, log=(self.project/"log").read_text())])
+        return json.dumps(self.reply)
+
+    def stream(self, steps, *extra, response=None, status="SUCCESS", after=()):
+        if response is None:
+            response = "".join(row.get("text_delta", "") for row in steps)
+        rows = [dict(event="init", conversation_id=SID, init=dict(model=self.model)),
+                *(dict(event="step_update", step_update=row) for row in steps), *after,
+                dict(event="result", result=dict(status=status, response=response, conversation_id=SID))]
+        (self.project/"stream").write_text(json.dumps(rows))
+        return self.invoke("gemini", "stream", "--model", self.model, "--brief", self.brief,
+                           "--allow-send", *extra)
+
+    def test_gemini_brief_steps_and_resume(self):
+        answer = self.brief_fixture()
+        steps = [step(0, INITIAL), step(1, TEXT, "hidden1234567", ACTIVE), step(1, TEXT, "!"),
+                 step(2, TOOL, state=ACTIVE), step(2, TOOL, duration_seconds=1),
+                 step(3, TEXT, answer[:12], ACTIVE), step(3, TEXT, answer[12:36], ACTIVE),
+                 step(3, TEXT, answer[36:60], ACTIVE), step(3, TEXT, answer[60:108], ACTIVE),
+                 step(3, TEXT, answer[108:120], ACTIVE),
+                 step(3, TEXT, answer[120:], usage={}, duration_seconds=1)]
+        code, data = self.stream(steps)
+        self.assertEqual(code, 0, data)
+        self.assertEqual(data["verification"], "client")
+        record = json.loads(Path(data["record"]).read_text())
+        self.assertEqual(record["evidence"], self.reply["evidence"])
+        self.assertEqual(record["rework"], self.reply["rework"])
+        blocked = json.dumps(dict(status="blocked", reason="test", rework=self.reply["rework"]))
+        code, data = self.stream([step(7, TEXT, answer), step(8, TOOL), step(9, TEXT, blocked)],
+                                 "--resume", SID, "--record", data["record"])
+        self.assertNotEqual(code, 0)
+        self.assertEqual(data["status"], "blocked", data)
+        self.assertEqual(data["reason"], "test")
+        self.assertIn("--conversation", json.loads((self.project/"args").read_text()))
+        self.assertEqual(self.stream([], response=answer)[0], 0)
+        self.assertEqual(self.stream([step(0, TEXT), step(1, TOOL), step(2, TEXT, answer)])[0], 0)
+        self.assertEqual(self.stream([step(0, TEXT, "hidden"*800), step(1, TEXT, answer)])[0], 0)
+        self.assertEqual(self.stream([step(0, TEXT, "进度🍉"), step(1, TEXT, answer.ljust(4096))])[0], 0)
+
+    def test_gemini_brief_system_message_on_resume(self):
+        answer = self.brief_fixture()
+        code, previous = self.stream([step(0, TEXT, answer)])
+        self.assertEqual(code, 0, previous)
+        steps = [step(167, INITIAL), step(168, "system_message"),
+                 step(169, TOOL, state=ACTIVE), step(169, TOOL),
+                 step(170, TEXT, answer[:12], ACTIVE), step(170, TEXT, answer[12:])]
+        code, data = self.stream(steps, "--resume", SID, "--record", previous["record"])
+        self.assertEqual(code, 0, data)
+        self.assertEqual((data["status"], data["session"]), ("done", SID))
+        self.assertEqual(json.loads(Path(data["record"]).read_text())["evidence"], self.reply["evidence"])
+
+    def test_gemini_brief_system_message_is_nontext(self):
+        answer = self.brief_fixture()
+        first, system, last = step(167, TEXT, answer), step(168, "system_message"), step(169, TEXT, answer)
+        for case, rows in {
+            "stale": [first, system],
+            "fake-answer": [dict(system, text_delta=answer)],
+            "progress": [dict(system, text_delta="hidden"), last],
+            "tool-name": [dict(system, tool_name="hidden"), last],
+            "tool-info": [dict(system, tool_info={}), last],
+            "error": [dict(system, error="hidden"), last],
+            "unfinished": [dict(system, state=ACTIVE), last],
+            "gap": [first, dict(system, step_index=169), step(170, TEXT, answer)],
+            "unknown": [dict(system, step_type="hidden"), last],
+        }.items():
+            with self.subTest(case=case):
+                code, data = self.stream(rows)
+                self.assertNotEqual(code, 0, data)
+                self.assertEqual((data["reason"], data["diagnostic"]["stage"]), ("protocol", "step"))
+
+    def test_gemini_brief_tool_error_recovery(self):
+        answer = self.brief_fixture()
+        steps = [step(477, TEXT), step(478, TOOL, state=ACTIVE), step(478, TOOL, state="ERROR"),
+                 step(479, TOOL, state=ACTIVE), step(479, TOOL),
+                 step(480, TEXT, answer[:12], ACTIVE), step(480, TEXT, answer[12:])]
+        code, data = self.stream(steps)
+        self.assertEqual(code, 0, data)
+        self.assertEqual(data["status"], "done")
+        self.assertEqual(json.loads(Path(data["record"]).read_text())["evidence"], self.reply["evidence"])
+        blocked = json.dumps(dict(status="blocked", reason="test", rework=self.reply["rework"]))
+        code, data = self.stream([step(477, TEXT, answer), steps[1],
+                                  dict(steps[2], tool_info=None, error=None), step(479, TEXT, blocked)])
+        self.assertNotEqual(code, 0)
+        self.assertEqual((data["status"], data["reason"]), ("blocked", "test"))
+
+    def test_gemini_brief_tool_error_rejects_invalid_recovery(self):
+        answer = self.brief_fixture()
+        active, failed = step(478, TOOL, state=ACTIVE), step(478, TOOL, state="ERROR")
+        last = step(479, TEXT, answer)
+        for case, (rows, options) in {
+            "stale": ([step(477, TEXT, answer), active, failed], {}),
+            "non-tool": ([step(478, TEXT, state=ACTIVE), step(478, TEXT, state="ERROR"), last], {}),
+            "missing-start": ([failed, last], {}),
+            "missing-start-name": ([dict(active, tool_name=None), failed, last], {}),
+            "missing-name": ([active, dict(failed, tool_name=None), last], {}),
+            "missing-info": ([active, {k: v for k, v in failed.items() if k != "tool_info"}, last], {}),
+            "text": ([active, dict(failed, text_delta="hidden"), last], {}),
+            "explicit": ([active, dict(failed, error="hidden"), last], {}),
+            "empty-name": ([active, dict(failed, tool_name=""), last], {}),
+            "identity": ([active, dict(failed, model="hidden"), last], {}),
+            "reopened": ([active, failed, step(478, TOOL), last], {}),
+            "gap": ([active, failed, step(480, TEXT, answer)], {}),
+            "aggregate": ([active, failed, last], dict(response=answer+" ")),
+            "status": ([active, failed, last], dict(status="FAILED")),
+            "evidence": ([active, failed, step(479, TEXT, json.dumps(dict(self.reply, evidence=[])))], {}),
+        }.items():
+            with self.subTest(case=case):
+                code, data = self.stream(rows, **options)
+                self.assertNotEqual(code, 0, data)
+                self.assertEqual((data["status"], data["reason"]), ("error", "protocol"))
+                self.assertNotIn("first_log", data)
+
+    def test_gemini_brief_rejects_stale_and_ambiguous_steps(self):
+        answer = self.brief_fixture()
+        valid = step(0, TEXT, answer)
+        cases = {
+            "tool-last": ([valid, step(1, TOOL)], {}),
+            "work-last": ([valid], dict(after=[dict(event="tool", text="hidden")])),
+            "incomplete": ([step(0, TEXT, answer, ACTIVE)], {}),
+            "empty-final": ([valid, step(1, TEXT)], {}),
+            "changed-type": ([step(0, TOOL, state=ACTIVE), valid], {}),
+            "reopened": ([valid, step(0, TEXT, " ")], {}),
+            "unfinished": ([step(0, TOOL, state=ACTIVE), step(1, TEXT, answer)], {}),
+            "gap": ([step(0, TOOL), step(2, TEXT, answer)], {}),
+            "reverse": ([step(1, TOOL), valid], {}),
+            "bad-index": ([dict(valid, step_index=True)], {}),
+            "missing-state": ([dict(step_index=0, step_type=TEXT, text_delta=answer)], {}),
+            "bad-state": ([dict(valid, state="hidden")], {}),
+            "wrong-case": ([dict(valid, state="done")], {}),
+            "bad-type": ([dict(valid, step_type="hidden")], {}),
+            "tool-text": ([step(0, TOOL, answer)], {}),
+            "mixed": ([dict(valid, tool_name="hidden")], {}),
+            "bad-delta": ([dict(valid, text_delta=None)], dict(response=answer)),
+            "identity": ([dict(valid, model="hidden")], {}),
+            "session": ([dict(valid, conversation_id="hidden")], {}),
+            "failed": ([valid], dict(status="FAILED")),
+            "partial": ([step(0, TEXT, answer[5:])], dict(response=answer)),
+            "aggregate": ([step(0, TEXT, "hidden"), step(1, TEXT, answer)], dict(response=answer)),
+            "swapped": ([valid], dict(response=answer+" ")),
+            "json-across-steps": ([step(0, TEXT, answer[:6]), step(1, TEXT, answer[6:])], {}),
+            "oversize": ([step(0, TEXT, answer.ljust(4097))], {}),
+            "duplicate-key": ([step(0, TEXT, '{"status":"hidden",'+answer[1:])], {}),
+            "trailing": ([step(0, TEXT, answer+"hidden")], {}),
+            "shared-log": ([step(0, TEXT, json.dumps(dict(self.reply, rework=(self.project/"log").read_text())))], {}),
+        }
+        for case, (steps, options) in cases.items():
+            with self.subTest(case=case):
+                code, data = self.stream(steps, **options)
+                self.assertNotEqual(code, 0, data)
+                self.assertEqual((data["status"], data["reason"]), ("error", "protocol"))
+                self.assertNotIn("first_log", data)
+
+    def test_gemini_brief_protocol_diagnostics(self):
+        answer = self.brief_fixture()
+        for stage, last, options in [
+            ("step", step(1, TOOL), {}),
+            ("aggregate", step(1, TEXT, answer), dict(response=answer)),
+            ("json", step(1, TEXT, "{hidden"), {}),
+            ("evidence", step(1, TEXT, json.dumps(dict(self.reply, rework=(self.project/"log").read_text()))), {}),
+        ]:
+            with self.subTest(stage=stage):
+                code, data = self.stream([step(0, TEXT, answer), last], **options)
+                self.assertNotEqual(code, 0)
+                self.assertEqual(data["reason"], "protocol")
+                self.assertIn("diagnostic", data)
+                diagnostic = data["diagnostic"]
+                self.assertEqual(diagnostic["stage"], stage)
+                self.assertEqual(diagnostic, json.loads(Path(data["record"]).read_text())["diagnostic"])
+                if stage == "json":
+                    self.assertEqual(diagnostic, dict(stage="json", text_steps=2, answer_chars=7, offset=1))
 
     def test_short_turn_without_loop(self):
         self.install("copy")
