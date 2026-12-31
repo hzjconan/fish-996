@@ -29,7 +29,7 @@
 
 1. **设计**　让 task-handoff 给出[施工单](skills/task-handoff/references/handoff-template.md)。把关键入口、归属、状态变化和错误反例写进当前批次。实施人能按顺序动手，无需重新做架构选择。默认隔离实施。只有微小、低风险、范围封闭且不改共享契约的单批，才可自动选择主会话实施。起步上下文混杂或不足时，设计也隔离。
 2. **实施**　同一 Story 首次实施或实验前确认实施方，已指定或明确不指定就不再问。定稿后另核对开工授权，按[实施员协议](skills/task-implement/references/implementer-protocol.md)先测后改。跨模块确有独立交付时才[按批交接](skills/task-implement/references/batches.md)。每批新上下文，串行写，批内返工回原人。只传当批切片与直接前置的已核验结果。高风险在错误会向下游传播前安排独立检查点，用户暂停点另计。
-3. **验证**　实施员自己诊断失败。主会话核对已有证据，按改动补跑受影响项。同版最终全量通过再送审。项目可沿用原命令，或选装 [task-check](skills/task-check/SKILL.md)。原生中间自检的普通运行可用 `reuse ID RUN` 查中间证据，跨版本和父子覆盖需明确审查[输入范围和计数](skills/task-check/references/contract.md)。受限执行、最终验收及旧派发的凭据不可替代。
+3. **验证**　实施员自己诊断失败。主会话核对已有证据，按改动补跑受影响项。默认整单同版全量，正式首审必须实跑。项目可沿用原命令，或选装 [task-check](skills/task-check/SKILL.md)。原生中间自检的普通运行可用 `reuse ID RUN` 查中间证据，跨版本和父子覆盖需明确审查[输入范围和计数](skills/task-check/references/contract.md)。仅新原生低风险局部返工续审，项目已评审选用且完成影子对照的封闭测试才可用 [review ID RUN](skills/task-check/references/contract.md#低风险返工续审) 核单项候选，逐项核原日志与验收覆盖。受限执行、发版及旧派发仍须实跑。
 4. **复审**　[独立审查员](skills/task-review-loop/references/reviewer-protocol.md)先按需求反推所有入口与反例，再对照施工单、差异与实跑结果，一次交回可证实的问题和盲区。默认一人，只有两组高风险各自值得深查且责任清晰时才两人同版并行。主会话裁决，同根因一次返给原人，复测相邻路径和新引入的风险。每检查点最多两轮，正式最多五轮，连续两轮同一阻断未结也要停报。未解决的必修项不能通过。
 
 ### 试用与成本复盘

@@ -23,3 +23,5 @@ python3 -I -B "$check" clean "$rid"
 仅使用带锁派发协议的跨端按派发中的固定清单执行 `run ID --dispatch DISPATCH`，仅交回运行编号。冻结的 task-batch v1 按原固定版本协议续做，原生和最终验证使用 `run ID --story STORY --dispatch DISPATCH`，两个编号由当前 task-batch 状态提供。仅原生实施和最终宿主的新派发可接收，不能复用旧 run。外部门禁由各自获授权适配器执行。受限项始终独立授权，详见[派发、影响建议和复用](references/contract.md#派发影响建议和复用)。
 
 原生中间自检去重可用 `reuse ID RUN` 只读核对普通运行。默认限同版，跨版须显式声明封闭 inputs，直接覆盖须经审查的 covers。仅 `status=reusable` 表示指定范围仍适用。保留原编号，不能当作派发回执或最终全量。见[原生检查的只读复用](references/contract.md#原生检查的只读复用)。
+
+正式首审整单同版全量实跑。仅新原生低风险局部返工续审，经项目评审选用并完成影子对照的封闭 test 可用 `review ID RUN` 只读核对单项候选。核实原日志和验收覆盖，疑问全跑。见[低风险返工续审](references/contract.md#低风险返工续审)。

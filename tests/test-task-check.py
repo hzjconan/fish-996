@@ -62,6 +62,258 @@ class Runner(unittest.TestCase):
         self.save()
         return src
 
+    def review_setup(self):
+        src = self.declared()
+        self.config["review_reuse"] = ["unit"]
+        self.save()
+        return src
+
+    def refused(self, rid, key="unit"):
+        answer = self.call("review", key, rid, code=2)
+        self.assertEqual((answer.get("status"), answer.get("action")), ("blocked", "rerun"))
+        self.assertTrue(answer["reason"])
+        self.assertNotIn("evidence", answer)
+
+    def test_review_shadow(self):
+        src = self.review_setup()
+        fixture = src/"example.py"
+        assertion = src/"assertion.py"
+        dep = src/"dependency.py"
+        assertion.write_text("assert read('example.py') == read('dependency.py')")
+        dep.write_text("old")
+        self.tool.write_text("from pathlib import Path\n"
+                             "def read(name): return (Path('src')/name).read_text()\n"
+                             "exec(read('assertion.py'))\nprint('TASK_CHECK count=1 skip=0')")
+        row = self.call("run", "unit")
+        for change, scope, code in [(None,"source",0), (self.root/"README","inputs",0),
+                                    (self.tool,None,0), (assertion,None,0),
+                                    (dep,None,1), (fixture,None,1)]:
+            with self.subTest(change=change):
+                rid = row["run"]
+                if change:
+                    original = change.read_text() if change.exists() else ""
+                    change.write_text(original+"\n")
+                if scope:
+                    proof = self.call("review", "unit", rid)
+                    for field in ("run","source","check","count","skip","digest","log","binding"):
+                        self.assertEqual(proof[field], row[field])
+                    self.assertNotIn("evidence", proof)
+                    self.assertEqual((proof["status"],proof["scope"]), ("reusable",scope))
+                    self.assertRegex(proof["inputs_digest"], r"^[a-f0-9]{64}$")
+                    self.assertEqual(proof, self.call("review", "unit", rid))
+                    if scope == "inputs":
+                        self.assertEqual(self.call("result", rid, code=1)["status"], "stale")
+                else:
+                    self.refused(rid)
+                row = self.call("run", "unit", code=code)
+                if scope:
+                    self.assertEqual(row["source"], proof["current_source"])
+                    self.assertEqual(row["count"], proof["count"])
+                if code:
+                    self.assertIn("AssertionError", Path(row["log"]).read_text())
+                    change.write_text(original)
+                    row = self.call("run", "unit")
+
+    def test_review_only_declared_test_itself(self):
+        self.declared()
+        rid = self.call("run", "unit")["run"]
+        self.refused(rid)
+        self.config["checks"].update(host=dict(kind="external",gate="host"),
+                                     lint=dict(self.entry,kind="check"), full=dict(self.entry))
+        self.config["inputs"]["lint"] = ["probe.py"]
+        for value in (None, [], True, "unit", ["unit","unit"], ["host"], ["bad"], ["lint"], ["full"]):
+            self.config["review_reuse"] = value
+            self.save()
+            self.call("list", code=2)
+        self.config["inputs"]["full"] = ["probe.py"]
+        self.config.update(review_reuse=["unit","full"], covers={"full":["unit"]})
+        self.save()
+        self.refused(rid)
+        self.tool.write_text("print('TASK_COVER unit count=1 skip=0')\n"+self.tool.read_text())
+        unit = self.call("run", "unit")["run"]
+        full = self.call("run", "full")["run"]
+        self.call("reuse", "unit", full)
+        self.refused(full)
+        self.refused(unit, "host")
+        self.call("review", "unit", unit)
+        self.call("review", "unit", unit, "--dispatch", "a"*32, code=2)
+        fd = os.open(self.root, os.O_RDONLY)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            self.refused(unit)
+        finally:
+            os.close(fd)
+
+    def test_review_latest_actual_attempt(self):
+        self.review_setup()
+        self.entry.update(timeout=1, reuse_inputs=["probe.py"])
+        self.save()
+        original = self.tool.read_text()
+        for script, code in [(OK,0), ("pass",1), ("raise SystemExit(2)",1),
+                             ("import time; time.sleep(3)",1), (original,0)]:
+            old = self.call("run", "unit")["run"]
+            self.call("run","unit","--reuse",old)
+            self.call("review", "unit", old)
+            self.tool.write_text(script)
+            new = self.call("run", "unit", code=code)["run"]
+            if script != original:
+                self.refused(new)
+            self.tool.write_text(original)
+            self.refused(old)
+            self.call("clean", new)
+            self.refused(old)
+        old = self.call("run", "unit")["run"]
+        del self.config["review_reuse"]
+        self.save()
+        self.call("run", "unit")
+        self.config["review_reuse"] = ["unit"]
+        self.save()
+        self.refused(old)
+
+    def test_review_non_native_attempt_supersedes(self):
+        # Exercise the runner after synthetic authorization, without dispatching.
+        self.review_setup()
+        original = self.tool.read_text()
+        for host in (True, False):
+            old = self.call("run","unit")["run"]
+            self.tool.write_text("raise SystemExit(1)")
+            code = """
+import json, runpy, sys
+m = runpy.run_path(sys.argv[1])
+checks, prefix = m['config']()
+item = checks['unit']
+row, code = m['run']('unit', item, prefix, dispatch='a'*32,
+    host=item if sys.argv[2]=='True' else None,
+    batch=dict(channel='external', story='b'*32, batch='one'))
+print(json.dumps(row))
+sys.exit(code)
+"""
+            result = subprocess.run([sys.executable,"-I","-B","-c",code,SCRIPT,str(host)],
+                                    capture_output=True,text=True,cwd=self.root,timeout=15)
+            self.assertEqual(result.returncode,1,result.stderr)
+            row = json.loads(result.stdout)
+            self.assertEqual((row["status"],row["reason"]),("failed","command"))
+            self.addCleanup(self.clean,row["run"])
+            self.tool.write_text(original)
+            self.refused(row["run"])
+            self.refused(old)
+
+    def test_review_interrupted_and_missing_evidence(self):
+        import signal
+        self.review_setup()
+        old = self.call("run","unit")["run"]
+        original = self.tool.read_text()
+        import time
+        ready = self.base/"ready"
+        self.tool.write_text(f"import time; open({str(ready)!r},'w').close(); time.sleep(5)")
+        with subprocess.Popen([sys.executable,"-I","-B",SCRIPT,"run","unit"],cwd=self.root,
+                              stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True) as proc:
+            rid = proc.stderr.readline().strip().removeprefix("run=")
+            self.addCleanup(self.clean,rid)
+            for _ in range(100):
+                if ready.exists():
+                    break
+                time.sleep(.03)
+            self.assertTrue(ready.exists())
+            proc.send_signal(signal.SIGTERM)
+            output, _ = proc.communicate(timeout=15)
+        self.assertEqual(json.loads(output)["reason"],"interrupted")
+        self.tool.write_text(original)
+        self.refused(old)
+        row = self.call("run","unit")
+        log = Path(row["log"])
+        moved = log.with_suffix(log.suffix+".held")
+        log.rename(moved)
+        try:
+            self.refused(row["run"])
+            self.refused(old)
+        finally:
+            moved.rename(log)
+
+    def test_review_revoke_unlink_error(self):
+        self.review_setup()
+        row = self.call("run", "unit")
+        latest = Path(f"/tmp/task-check-{row['project']}-unit.latest")
+        self.addCleanup(latest.unlink, missing_ok=True)
+        original = self.tool.read_text()
+        self.tool.write_text("raise SystemExit(1)")
+        code = """
+import runpy, sys
+from pathlib import Path
+unlink = Path.unlink
+target = sys.argv[2]
+def fail(path, *args, **kwargs):
+    if str(path) == target:
+        raise PermissionError()
+    return unlink(path, *args, **kwargs)
+Path.unlink = fail
+sys.argv = [sys.argv[1], 'run', 'unit']
+runpy.run_path(sys.argv[0], run_name='__main__')
+"""
+        proc = subprocess.run([sys.executable, "-I", "-B", "-c", code, SCRIPT, latest],
+                              cwd=self.root, text=True, capture_output=True, timeout=15)
+        self.assertEqual(proc.returncode, 1, proc.stdout)
+        failed = json.loads(proc.stdout)
+        self.addCleanup(self.clean,failed["run"])
+        self.assertEqual(failed["reason"],"command")
+        self.tool.write_text(original)
+        self.refused(row["run"])
+
+    def test_review_integrity(self):
+        from unittest.mock import patch
+        src = self.review_setup()
+        binary = self.base/"test-tool"
+        binary.write_text("#!/bin/sh\nexec python3 -I -B probe.py\n")
+        binary.chmod(0o700)
+        self.entry["argv"] = [binary.name, "probe.py"]
+        self.save()
+        with patch.dict(os.environ, PATH=str(self.base)+":"+os.environ["PATH"]):
+            row = self.call("run", "unit")
+            rid = row["run"]
+            self.call("review", "unit", rid)
+            with patch.dict(os.environ, LANG="test-change"):
+                self.refused(rid)
+            (src/"link").symlink_to(self.tool)
+            self.refused(rid)
+            (src/"link").unlink()
+            self.entry["timeout"] += 1
+            self.save()
+            self.refused(rid)
+            self.entry["timeout"] -= 1
+            self.save()
+            self.call("review", "unit", rid)
+            binary.write_text(binary.read_text()+"\n# updated")
+            self.refused(rid)
+            row = self.call("run", "unit")
+            log = Path(row["log"])
+            log.write_bytes(b"changed\n"+log.read_bytes())
+            self.refused(row["run"])
+
+    def test_review_missing_or_replaced_pointer(self):
+        self.review_setup()
+        row = self.call("run","unit")
+        rid = row["run"]
+        latest = Path(f"/tmp/task-check-{row['project']}-unit.latest")
+        data = latest.read_bytes()
+        latest.unlink()
+        self.refused(rid)
+        latest.touch(mode=0o600)
+        latest.write_bytes(data)
+        self.refused(rid)
+        latest.unlink()
+        latest.mkdir()
+        try:
+            new = self.call("run","unit")["run"]
+            self.call("result", new)
+            self.refused(new)
+        finally:
+            latest.rmdir()
+        new = self.call("run","unit")["run"]
+        self.call("clean", rid)
+        self.call("review","unit",new)
+        self.call("clean", new)
+        self.assertFalse(latest.exists())
+
     def test_reuse_tracks_contents_without_upgrading_result(self):
         src = self.declared()
         row = self.call("run", "unit")

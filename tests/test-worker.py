@@ -488,7 +488,7 @@ class Worker(unittest.TestCase):
     def test_installed_contract(self):
         self.install("copy")
         for file in (self.project/"AGENTS.md", self.skill/"SKILL.md"):
-            for clause in ("实施方", "只问一次", "不指定", "原生", "换 Story", "冲突", "复用", "外发", "未答"):
+            for clause in ("每个 Story", "首次实施或实验前确认一次实施方", "不指定", "原生", "冲突", "复用", "外发", "未答"):
                 with self.subTest(file=file.name, clause=clause):
                     self.assertIn(clause, file.read_text())
 

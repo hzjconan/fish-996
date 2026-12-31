@@ -56,7 +56,7 @@ def config_bytes():
 
 def config(raw=None):
     cfg = json.loads(config_bytes() if raw is None else raw, object_pairs_hook=distinct)
-    require(isinstance(cfg, dict) and set(cfg) <= {"checks", "log_prefix", "impact", "inputs", "covers"})
+    require(isinstance(cfg, dict) and set(cfg) <= {"checks", "log_prefix", "impact", "inputs", "covers", "review_reuse"})
     prefix = cfg.get("log_prefix", "task-check")
     require(re.fullmatch(PREFIX, prefix))
     checks = cfg["checks"]
@@ -101,6 +101,10 @@ def config(raw=None):
                 for name in names:
                     require(isinstance(name, str) and len(name) <= 240 and re.fullmatch(ARG, name.removesuffix("/"))
                             and not {".", "..", ".git"}.intersection(name.lower().split("/")))
+    if "review_reuse" in cfg:
+        keys = cfg["review_reuse"]
+        require(isinstance(keys, list) and keys and len(keys) == len(set(keys)))
+        require(all(key in cfg.get("inputs", {}) and checks[key]["kind"] == "test" for key in keys))
     return checks, prefix
 
 
@@ -239,24 +243,82 @@ def covered_count(log, requested, total):
     return count
 
 
-def reuse_report(row, requested, checks, log, raw):
+def latest_path(key):
+    require(re.fullmatch(ID, key))
+    return Path(f"/tmp/task-check-{PROJECT}-{key}.latest")
+
+
+def ticket(handle):
+    info = os.fstat(handle.fileno())
+    return hashlib.sha256(str((info.st_dev, info.st_ino, info.st_ctime_ns)).encode()).hexdigest()
+
+
+def revoke(key, rid=None):
+    # Under the exclusive project lock. Every new execution, including a
+    # dispatch or a run with opt-in removed, supersedes the old candidate.
+    path = latest_path(key)
+    try:
+        info = path.lstat()
+        if not (stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid()
+                and info.st_nlink == 1 and stat.S_IMODE(info.st_mode) == 0o600):
+            return False
+        if rid:
+            with private(path) as handle:
+                if handle.read(17) != rid.encode():
+                    return False
+        path.unlink()
+        return True
+    except FileNotFoundError:
+        return True
+    except (OSError, ValueError):
+        if not rid:
+            # If unlink is unavailable, invalidate in place. Never start a
+            # new attempt while an intact older ticket could still be valid.
+            with private(path, os.O_RDWR) as handle:
+                handle.truncate(0)
+        return False
+
+
+def issue(key, rid):
+    # Missing or damaged index disables review, never the check itself.
+    try:
+        with private(latest_path(key), os.O_CREAT | os.O_EXCL | os.O_RDWR) as handle:
+            handle.write(rid.encode())
+            handle.flush()
+            return ticket(handle)
+    except (OSError, ValueError):
+        return None
+
+
+def reuse_report(row, requested, checks, log, raw, *, review=False):
     key = row["check"]
     cfg = json.loads(raw, object_pairs_hook=distinct)
     require(not row["host"] and row["dispatch"] is None and "batch" not in row and not row["skip"])
     require(requested == key or requested in cfg.get("covers", {}).get(key, []))
     require(row["kind"] == checks[key]["kind"] and row["gate"] == checks[key]["gate"])
+    if review:
+        require(key == requested and key in cfg.get("review_reuse", []) and row.get("review_ticket"))
+        require(not os.path.lexists(stamp_file(row["run"])))
     context = reusable_context(key, checks, raw)
     expected = row.pop("binding")
     require(context and expected == binding(row, context) and raw == config_bytes())
     scope = "source"
-    if row["source"] != fingerprint():
+    current = fingerprint()
+    if row["source"] != current:
         require({key, requested} <= cfg.get("inputs", {}).keys())
         scope = "inputs"
     count = row["count"]
     if requested != key:
         count = covered_count(log, requested, count) if checks[requested]["kind"] == "test" else 0
-    return dict(status="reusable", check=key, requested=requested, scope=scope, count=count,
-                skip=0, run=row["run"], log=row["log"], digest=row["digest"]), 0
+    proof = dict(status="reusable", check=key, requested=requested, scope=scope, count=count,
+                 skip=0, run=row["run"], log=row["log"], digest=row["digest"])
+    if review:
+        with private(latest_path(key)) as handle:
+            require(handle.read(17) == row["run"].encode() and ticket(handle) == row["review_ticket"])
+        require(context == reusable_context(key, checks, raw) and raw == config_bytes()
+                and current == fingerprint())
+        proof.update(source=row["source"], current_source=current, inputs_digest=context, binding=expected)
+    return proof, 0
 
 
 def record(rid):
@@ -478,6 +540,7 @@ def run(key, item, prefix, dispatch=None, reuse=None, host=None, batch=None, *,
                 and previous.get("environment") == env and previous["source"] == source)
         return dict(previous, reused_from=reuse), 0
     context = reusable_context(key, checks, raw) if not dispatch and host is None and not batch else None
+    index_ready = revoke(key)
     rid = secrets.token_hex(8)
     if dispatch and not host and not local and batch and data.get("usage_authorized") is True:
         count_attempt(data,rid)
@@ -519,6 +582,10 @@ def run(key, item, prefix, dispatch=None, reuse=None, host=None, batch=None, *,
         row["status"] = "failed" if row["reason"] else "passed"
         row["digest"] = digest_log(log)
         if context and row["status"] == "passed" and not row["skip"] and context == reusable_context(key, checks, raw):
+            if index_ready and key in json.loads(raw).get("review_reuse", []):
+                marker = issue(key, rid)
+                if marker:
+                    row["review_ticket"] = marker
             row["binding"] = binding(row, context)
         store(state, row)
     if batch:
@@ -546,7 +613,10 @@ def query(op, rid, *, requested=None):
         if "binding" in row:
             require(modern and re.fullmatch("[a-f0-9]{64}", row["binding"]))
             fields.add("binding")
-        if op == "reuse":
+        if "review_ticket" in row:
+            require(modern and re.fullmatch("[a-f0-9]{64}", row["review_ticket"]))
+            fields.add("review_ticket")
+        if op in ("reuse", "review"):
             require(row["status"] == "passed" and "binding" in row)
         if "batch" in row:
             require(modern and row["dispatch"] and isinstance(row["batch"],dict))
@@ -593,6 +663,8 @@ def query(op, rid, *, requested=None):
                         fence.unlink()
                     with private(stamp_file(rid)):
                         stamp_file(rid).unlink()
+                if "review_ticket" in row:
+                    revoke(row["check"], rid)
                 os.unlink(path)
                 state.unlink()
                 return dict(status="cleaned", run=rid), 0
@@ -611,8 +683,8 @@ def query(op, rid, *, requested=None):
                 require(row["exit"] == 0 and not row["timeout"] and row["reason"] is None)
                 if row["kind"] == "test":
                     require((row["count"], row["skip"]) == counts(log) and row["count"] > 0)
-                if op == "reuse":
-                    return reuse_report(row, requested, checks, log, raw)
+                if op in ("reuse", "review"):
+                    return reuse_report(row, requested, checks, log, raw, review=op == "review")
                 if row["source"] != fingerprint():
                     row.update(status="stale", reason="source-changed")
                 else:
@@ -628,8 +700,8 @@ def query(op, rid, *, requested=None):
 
 
 def main(args):
-    if len(args) == 3 and args[0] == "reuse":
-        return query("reuse", args[2], requested=args[1])
+    if len(args) == 3 and args[0] in ("reuse", "review"):
+        return query(args[0], args[2], requested=args[1])
     if args[:1] == ["suggest"]:
         checks, _ = config()
         rules = json.loads(config_bytes()).get("impact", {})
@@ -671,12 +743,15 @@ if __name__ == "__main__":
         lock = os.open(ROOT, os.O_RDONLY)
         if sys.argv[1:2] in (["run"], ["clean"]):
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        elif sys.argv[1:2] == ["reuse"]:
+        elif sys.argv[1:2] in (["reuse"], ["review"]):
             fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
         data, code = main(sys.argv[1:])
     except BlockingIOError:
         data, code = dict(status="blocked", reason="busy"), 2
     except (OSError, ValueError, KeyError, TypeError, RuntimeError, subprocess.SubprocessError):
         data, code = dict(status="error", reason="invalid-request-or-record"), 2
+    if sys.argv[1:2] == ["review"] and code:
+        reason = "busy" if data.get("reason") == "busy" else "review-proof-unavailable"
+        data, code = dict(status="blocked", reason=reason, action="rerun"), 2
     print(json.dumps(data))
     sys.exit(code)

@@ -434,10 +434,10 @@ for entry in "$t1_dir/generated.md" "$short" "$TMP_ROOT/t13/task-implement/task-
   done
 done
 review="$TMP_ROOT/t13/task-review-loop/task-review-loop"
-for term in '正式复审每轮先完成整单同版全量' '从未参与该 Story' '六类实证' '建议不阻断' '直接整体续审' '可还原快照' '全部未结项'; do
+for term in '正式首审整单同版全量实跑' 'review ID RUN' '影子对照' '独审复核全部验收覆盖' '从未参与该 Story' '六类实证' '建议不阻断' '直接整体续审' '可还原快照' '全部未结项'; do
   grep -Fq "$term" "$review/SKILL.md" || fail "T14: missing review guidance $term"
 done
-for term in '查完其余' '同根因家族' '建议不阻断'; do
+for term in '查完其余' 'review ID RUN' '同根因家族' '建议不阻断'; do
   grep -Fq "$term" "$review/references/reviewer-protocol.md" || fail "T14: missing reviewer guidance $term"
 done
 pass "Installed routing examples and review safeguards are present"
